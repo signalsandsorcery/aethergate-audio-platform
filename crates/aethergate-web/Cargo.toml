@@ -12,4 +12,4 @@ description = "AudioWorklet callback adapter for aethergate: drives any aetherga
 aethergate.workspace = true
 
 [dev-dependencies]
-runecraft-core = { path = "../../../runecraft-audio-core/crates/runecraft-core" }
+runecraft-core.workspace = true

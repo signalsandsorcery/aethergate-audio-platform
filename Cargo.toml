@@ -7,10 +7,10 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.99.1"
 license = "MIT"
-repository = "https://github.com/shiehn/aethergate-audio-platform"
-publish = false
+repository = "https://github.com/signalsandsorcery/aethergate-audio-platform"
+publish = true
 
 [workspace.dependencies]
-aethergate = { path = "crates/aethergate" }
-runecraft-core = { git = "https://github.com/shiehn/runecraft-audio-core.git", rev = "fb08da6d45be6eaa951b1b4a2133df29145927bd" }
-runecraft-rt = { git = "https://github.com/shiehn/runecraft-audio-core.git", rev = "fb08da6d45be6eaa951b1b4a2133df29145927bd" }
+aethergate = { path = "crates/aethergate", version = "0.1.0" }
+runecraft-core = "0.4.1"
+runecraft-rt = "0.4.1"
