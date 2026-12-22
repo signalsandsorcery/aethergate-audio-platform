@@ -104,7 +104,8 @@ impl WebRunner {
             return 0;
         }
         let samples = n * self.channels;
-        let now_ns = (self.rendered_frames as u128 * 1_000_000_000 / u128::from(self.sample_rate)) as u64;
+        let now_ns =
+            (self.rendered_frames as u128 * 1_000_000_000 / u128::from(self.sample_rate)) as u64;
         let time = IoTime::new(self.rendered_frames, now_ns, 0);
         self.runner.run(
             n,

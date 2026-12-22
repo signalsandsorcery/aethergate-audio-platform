@@ -6,7 +6,7 @@ version = 4
 name = "aethergate"
 version = "0.1.0"
 dependencies = [
- "runecraft-core 0.4.1 (git+https://github.com/shiehn/runecraft-audio-core.git?rev=fb08da6d45be6eaa951b1b4a2133df29145927bd)",
+ "runecraft-core",
  "runecraft-rt",
 ]
 
@@ -57,7 +57,7 @@ name = "aethergate-web"
 version = "0.1.0"
 dependencies = [
  "aethergate",
- "runecraft-core 0.4.1",
+ "runecraft-core",
 ]
 
 [[package]]
@@ -677,14 +677,8 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 [[package]]
 name = "runecraft-core"
 version = "0.4.1"
-dependencies = [
- "loom",
-]
-
-[[package]]
-name = "runecraft-core"
-version = "0.4.1"
-source = "git+https://github.com/shiehn/runecraft-audio-core.git?rev=fb08da6d45be6eaa951b1b4a2133df29145927bd#fb08da6d45be6eaa951b1b4a2133df29145927bd"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "39bb364f141243c260973e589248091987abd6cbc7554a666cc712bd4ed7b020"
 dependencies = [
  "loom",
 ]
@@ -692,11 +686,12 @@ dependencies = [
 [[package]]
 name = "runecraft-rt"
 version = "0.4.1"
-source = "git+https://github.com/shiehn/runecraft-audio-core.git?rev=fb08da6d45be6eaa951b1b4a2133df29145927bd#fb08da6d45be6eaa951b1b4a2133df29145927bd"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "443a0020fd232c9f32f3760109232be4673f1229c6fc1fe461eb72bfb95938c3"
 dependencies = [
  "libc",
  "loom",
- "runecraft-core 0.4.1 (git+https://github.com/shiehn/runecraft-audio-core.git?rev=fb08da6d45be6eaa951b1b4a2133df29145927bd)",
+ "runecraft-core",
  "windows-sys",
 ]
 
