@@ -30,8 +30,14 @@
   a default move, whatever `on_change` said (cpal ends a stream opened through its default-device handle when the
   default moves). Now an `OnChange::Stop` stream stays on its device, as on the other backends, and an
   `OnChange::Recreate` stream follows the default, which it looks at every 500 ms.
+- `aethergate-wasapi` recreates: an `OnChange::Recreate` input whose client was invalidated while its endpoint is
+  still listed (a format change) is opened again on it, and one on the system default follows the default when it
+  moves or its endpoint is lost. The capture thread does it itself, outside the capture loop, which gains two flag
+  reads per wake. A stream held after a lost default is open on the new default and not started: no microphone is
+  captured until `Stream::release_hold`. An invalidated client on an endpoint still listed now ends an
+  `OnChange::Stop` stream with `Event::ResetRequest` (it was `Event::Lost`).
 - `RoleReport::Pending` and `Change::Role`: a grant reported before its thread's first call says `Pending`, never a
-  guess (every `Event::Regranted` of the cpal backend, and an open whose first call is late). When the first call has
+  guess (every `Event::Regranted` of the cpal and WASAPI backends, and a cpal open whose first call is late). When the first call has
   settled the thread's class, `Stream::grant` reads it and one `Event::Changed` with `Change::Role` announces it
   (`runner::RunnerControl::settle_role`).
 - `DeviceInfo::default_for`: the directions a device is the host's default for (CoreAudio and the fake host), so a

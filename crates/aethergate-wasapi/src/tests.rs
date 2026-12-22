@@ -1,5 +1,6 @@
 //! The whole backend on a simulated WASAPI: the generic contract, negotiation, the privacy refusal, losses, silence,
-//! formats, splitting, a lost and a stalled endpoint, and the device watch.
+//! formats, splitting, a lost and a stalled endpoint, the device watch, and a stream opened again after a format
+//! change, a moved default and a lost default.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -8,8 +9,9 @@ use std::time::{Duration, Instant};
 
 use aethergate::contract::{self, Expect};
 use aethergate::{
-    DISCONTINUITY, DeviceChoice, DeviceId, Direction, Event, EventSink, Granted, Host, Io,
-    LOST_ESTIMATED, Mode, OpenError, OpenRequest, Process, Terminal, Transport, Want,
+    AfterLoss, CLOCK_RESET, Change, DISCONTINUITY, DeviceChoice, DeviceId, Direction, Event,
+    EventSink, Granted, Host, Io, LOST_ESTIMATED, Mode, OnChange, OpenError, OpenRequest, Process,
+    RoleReport, Stream, Terminal, Transport, Want,
 };
 
 use crate::MicrophoneAccess;
@@ -42,8 +44,10 @@ struct Dev {
     script: Mutex<VecDeque<Pkt>>,
     /// After the script: a period of the steady test signal per wake.
     steady: AtomicBool,
-    /// After this many packets in all, `next` fails with the queued error.
+    /// After this many packets in all, `next` fails with the queued error, once.
     fail_after: Mutex<Option<(u64, ApiError)>>,
+    /// How many times a client was started.
+    starts: AtomicU32,
     /// Opening fails with this.
     open_fails: Mutex<Option<ApiError>>,
     opens: AtomicU32,
@@ -87,6 +91,7 @@ impl Sim {
             script: Mutex::new(VecDeque::new()),
             steady: AtomicBool::new(true),
             fail_after: Mutex::new(None),
+            starts: AtomicU32::new(0),
             open_fails: Mutex::new(None),
             opens: AtomicU32::new(0),
             packets: AtomicU64::new(0),
@@ -130,6 +135,7 @@ impl Capture for SimCapture {
             self.restarted = true;
         }
         self.running = true;
+        self.dev.starts.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
     fn stop(&mut self) -> Result<(), ApiError> {
@@ -150,11 +156,14 @@ impl Capture for SimCapture {
             return Ok(None);
         }
         let n = self.dev.packets.load(Ordering::SeqCst);
-        if let Some((after, e)) = self.dev.fail_after.lock().unwrap().clone()
-            && n >= after
+        let mut fail = self.dev.fail_after.lock().unwrap();
+        if let Some((after, _)) = &*fail
+            && n >= *after
+            && let Some((_, e)) = fail.take()
         {
             return Err(e);
         }
+        drop(fail);
         let p = if let Some(p) = self.dev.script.lock().unwrap().pop_front() {
             p
         } else if self.dev.steady.load(Ordering::SeqCst) {
@@ -559,12 +568,16 @@ fn an_oversized_packet_is_split_to_the_period() {
 #[test]
 fn an_invalidated_endpoint_stops_the_stream_with_lost() {
     let sim = Sim::new();
-    *sim.0.fail_after.lock().unwrap() = Some((3, ApiError::Invalidated));
-    let host = HostOf::new(sim);
+    let host = HostOf::new(sim.clone());
     let (sink, events) = EventSink::channel(16);
-    let _w = host.watch(sink).unwrap();
+    // The sink of a watch that is closed at once: the stream posts to it, and no device notice is mixed in.
+    drop(host.watch(sink).unwrap());
     let (p, seen) = rec();
     let s = host.open(&input(), p).unwrap();
+    until("three calls", || seen.calls.load(Ordering::SeqCst) >= 3);
+    // The endpoint is gone from the list by the time its client fails.
+    sim.0.endpoints.lock().unwrap().retain(|e| e.id != MIC);
+    *sim.0.fail_after.lock().unwrap() = Some((0, ApiError::Invalidated));
     until("the stop", || s.is_stopped());
     assert!(seen.calls.load(Ordering::SeqCst) >= 3);
     // The capture thread marks the stream stopped first and drops the process as it ends, a moment later.
@@ -573,6 +586,251 @@ fn an_invalidated_endpoint_stops_the_stream_with_lost() {
     });
     let lost = events.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(lost, Event::Lost(DeviceId(MIC.into())));
+    s.close();
+}
+
+/// A client invalidated while its endpoint is still listed: the endpoint's format changed. A stream that stops on a
+/// change ends with the reset request, not as lost. (`--cfg mutant_wasapi_invalidated_always_lost` fails it.)
+#[test]
+fn an_invalidated_client_on_a_listed_endpoint_is_a_reset_request() {
+    let sim = Sim::new();
+    *sim.0.fail_after.lock().unwrap() = Some((3, ApiError::Invalidated));
+    let host = HostOf::new(sim.clone());
+    let (p, _seen) = rec();
+    let s = host.open(&input(), p).unwrap();
+    until("the stop", || s.is_stopped());
+    assert_eq!(
+        s.ended_by(),
+        Some(Event::ResetRequest(DeviceId(MIC.into())))
+    );
+    assert_eq!(
+        sim.0.opens.load(Ordering::SeqCst),
+        1,
+        "a Stop stream opens once"
+    );
+    s.close();
+}
+
+fn recreating(after: AfterLoss) -> OpenRequest {
+    let mut r = input();
+    r.on_change = OnChange::Recreate {
+        after_lost_default: after,
+    };
+    r
+}
+
+/// The next `Regranted` among the events: (device, rate, generation, cause).
+fn regranted(events: &std::sync::mpsc::Receiver<Event>) -> (String, u32, u32, Event) {
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        match events.recv_timeout(Duration::from_millis(50)) {
+            Ok(Event::Regranted { id, granted, cause }) => {
+                assert_eq!(granted.role, RoleReport::Pending, "known when it captures");
+                return (id.0, granted.rate, granted.generation, *cause);
+            }
+            _ => assert!(Instant::now() < end, "no Regranted"),
+        }
+    }
+}
+
+fn captures_on(seen: &Seen) {
+    let at = seen.calls.load(Ordering::SeqCst);
+    until("calls on the new grant", || {
+        seen.calls.load(Ordering::SeqCst) >= at + 3
+    });
+}
+
+fn rests(seen: &Seen) {
+    std::thread::sleep(Duration::from_millis(60));
+    let at = seen.calls.load(Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(seen.calls.load(Ordering::SeqCst), at, "no call");
+}
+
+fn recreate_on(
+    sim: &Sim,
+    after: AfterLoss,
+) -> (Stream, Arc<Seen>, std::sync::mpsc::Receiver<Event>) {
+    let host = HostOf::new(sim.clone());
+    let (sink, events) = EventSink::channel(64);
+    // The sink of a watch that is closed at once: the stream posts to it, and no device notice is mixed in.
+    drop(host.watch(sink).unwrap());
+    let (p, seen) = rec();
+    let s = host.open(&recreating(after), p).unwrap();
+    until("the first calls", || seen.calls.load(Ordering::SeqCst) >= 3);
+    (s, seen, events)
+}
+
+/// The endpoint's format changes under a `Recreate` stream: it is opened again on the same endpoint, on the stream's
+/// own thread, behind the same `Stream` and `Process`. (`--cfg mutant_wasapi_invalidated_always_lost` fails it.)
+#[test]
+fn a_format_change_opens_the_endpoint_again_and_captures_on() {
+    let sim = Sim::new();
+    let (s, seen, events) = recreate_on(&sim, AfterLoss::Hold);
+    assert_eq!(seen.flags.load(Ordering::SeqCst) & CLOCK_RESET, 0);
+    sim.0.shape.lock().unwrap().rate = 44_100;
+    *sim.0.fail_after.lock().unwrap() = Some((0, ApiError::Invalidated));
+    let (on, rate, generation, cause) = regranted(&events);
+    assert_eq!((on.as_str(), rate, generation), (MIC, 44_100, 1));
+    assert_eq!(cause, Event::ResetRequest(DeviceId(MIC.into())));
+    captures_on(&seen);
+    assert!(!s.is_held() && !s.is_stopped());
+    assert_ne!(
+        seen.flags.load(Ordering::SeqCst) & CLOCK_RESET,
+        0,
+        "the first call on the new grant says the clock started again"
+    );
+    // The thread's class is announced once it captures again, and the grant says the same.
+    let role = loop {
+        match events.recv_timeout(Duration::from_secs(5)) {
+            Ok(Event::Changed {
+                what: Change::Role(role),
+                ..
+            }) => break role,
+            Ok(_) => {}
+            Err(e) => panic!("no role announcement: {e}"),
+        }
+    };
+    assert_ne!(role, RoleReport::Pending);
+    assert_eq!(s.grant().role, role);
+    assert_eq!(s.grant().rate, 44_100);
+    assert_eq!(sim.0.opens.load(Ordering::SeqCst), 2);
+    assert!(!seen.dropped.load(Ordering::SeqCst), "the same process");
+    s.close();
+    assert!(seen.dropped.load(Ordering::SeqCst));
+}
+
+/// The default moves while the old endpoint is still there: a `Recreate` stream on the default moves with it and is
+/// never held. (`--cfg mutant_wasapi_default_move_unseen` fails it.)
+#[test]
+fn a_moved_default_moves_the_stream_and_never_holds() {
+    let sim = Sim::new();
+    let (s, seen, events) = recreate_on(&sim, AfterLoss::Hold);
+    *sim.0.default.lock().unwrap() = Some(USB.into());
+    let (on, _, generation, cause) = regranted(&events);
+    assert_eq!((on.as_str(), generation), (USB, 1));
+    assert_eq!(
+        cause,
+        Event::DefaultChanged {
+            direction: Direction::Input
+        }
+    );
+    captures_on(&seen);
+    assert!(!s.is_held(), "the old endpoint is still there: no hold");
+    assert_eq!(s.grant().device, DeviceId(USB.into()));
+    std::thread::sleep(Duration::from_millis(1_200));
+    assert_eq!(s.grant().generation, 1, "followed once");
+    s.close();
+}
+
+/// A stream that does not follow the default has no watch of it and stays where it is.
+#[test]
+fn a_stream_that_does_not_follow_is_left_alone_when_the_default_moves() {
+    for by_id in [false, true] {
+        let sim = Sim::new();
+        let host = HostOf::new(sim.clone());
+        let (p, seen) = rec();
+        let mut req = if by_id {
+            recreating(AfterLoss::Continue)
+        } else {
+            input()
+        };
+        if by_id {
+            req.device = DeviceChoice::Id(DeviceId(MIC.into()));
+        }
+        let s = host.open(&req, p).unwrap();
+        until("the first calls", || seen.calls.load(Ordering::SeqCst) >= 3);
+        *sim.0.default.lock().unwrap() = Some(USB.into());
+        std::thread::sleep(Duration::from_millis(1_200));
+        assert!(!s.is_stopped());
+        assert_eq!(s.grant().device, DeviceId(MIC.into()));
+        assert_eq!(sim.0.opens.load(Ordering::SeqCst), 1, "by id: {by_id}");
+        captures_on(&seen);
+        s.close();
+    }
+}
+
+/// The default endpoint is pulled out: the stream is opened on the new default, then held or not as asked. A held
+/// stream does not start its new endpoint (`--cfg mutant_wasapi_held_captures` fails that). The default's move, seen
+/// after the loss, changes nothing more: the same client captures on.
+#[test]
+fn a_lost_default_is_held_or_captures_on_as_asked() {
+    for after in [AfterLoss::Hold, AfterLoss::Continue] {
+        let sim = Sim::new();
+        let (s, seen, events) = recreate_on(&sim, after);
+        sim.0.endpoints.lock().unwrap().retain(|e| e.id != MIC);
+        *sim.0.default.lock().unwrap() = Some(USB.into());
+        *sim.0.fail_after.lock().unwrap() = Some((0, ApiError::Invalidated));
+        let (on, _, generation, cause) = regranted(&events);
+        assert_eq!((on.as_str(), generation), (USB, 1), "{after:?}");
+        assert_eq!(cause, Event::Lost(DeviceId(MIC.into())), "{after:?}");
+        if after == AfterLoss::Hold {
+            assert!(s.is_held());
+            rests(&seen);
+            // Held: the endpoint the stream was moved to is open and not started. No microphone is captured until
+            // the app says so.
+            assert_eq!(
+                sim.0.starts.load(Ordering::SeqCst),
+                1,
+                "not started while held"
+            );
+            s.release_hold();
+        }
+        assert!(!s.is_held());
+        captures_on(&seen);
+        std::thread::sleep(Duration::from_millis(1_200));
+        assert_eq!(s.grant().generation, 1, "{after:?}");
+        assert_eq!(sim.0.opens.load(Ordering::SeqCst), 2, "{after:?}");
+        assert_eq!(
+            sim.0.starts.load(Ordering::SeqCst),
+            2,
+            "the client that captures is not started a second time: {after:?}"
+        );
+        captures_on(&seen);
+        s.close();
+    }
+}
+
+/// The endpoint cannot be opened again: the stream ends with the event that broke it, and its process is kept until
+/// the close.
+#[test]
+fn a_refused_reopen_ends_with_the_original_event() {
+    let sim = Sim::new();
+    let (s, seen, _events) = recreate_on(&sim, AfterLoss::Continue);
+    *sim.0.open_fails.lock().unwrap() = Some(ApiError::Busy);
+    *sim.0.fail_after.lock().unwrap() = Some((0, ApiError::Invalidated));
+    until("the end", || s.is_stopped());
+    assert_eq!(
+        s.ended_by(),
+        Some(Event::ResetRequest(DeviceId(MIC.into())))
+    );
+    assert_eq!(s.grant().generation, 0);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!seen.dropped.load(Ordering::SeqCst), "kept until the close");
+    s.close();
+    assert!(seen.dropped.load(Ordering::SeqCst));
+}
+
+/// A stream the app paused stays paused on its new endpoint: the new client is not started until the resume.
+#[test]
+fn a_paused_stream_stays_paused_on_its_new_endpoint() {
+    let sim = Sim::new();
+    let (s, seen, events) = recreate_on(&sim, AfterLoss::Continue);
+    assert_eq!(s.pause(), Ok(()));
+    rests(&seen);
+    let starts = sim.0.starts.load(Ordering::SeqCst);
+    *sim.0.default.lock().unwrap() = Some(USB.into());
+    let (on, _, generation, _) = regranted(&events);
+    assert_eq!((on.as_str(), generation), (USB, 1));
+    rests(&seen);
+    assert_eq!(
+        sim.0.starts.load(Ordering::SeqCst),
+        starts,
+        "the new client is not started while paused"
+    );
+    assert_eq!(s.resume(), Ok(()));
+    captures_on(&seen);
+    assert_eq!(sim.0.starts.load(Ordering::SeqCst), starts + 1);
     s.close();
 }
 

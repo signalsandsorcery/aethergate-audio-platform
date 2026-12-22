@@ -8,13 +8,13 @@ use std::time::Duration;
 
 use aethergate::runner::Runner;
 use aethergate::{
-    DeviceChoice, DeviceId, DeviceInfo, DeviceSettings, Direction, Event, EventSink, Granted, Host,
-    HostError, OpenError, OpenRequest, Process, Stream, Watch,
+    DeviceChoice, DeviceId, DeviceInfo, DeviceSettings, Direction, Event, EventSink, Host,
+    HostError, OnChange, OpenError, OpenRequest, Process, Stream, Watch,
 };
 
 use crate::MicrophoneAccess;
 use crate::api::{Api, ApiError};
-use crate::capture::{Flags, Opened, thread};
+use crate::capture::{Flags, Opened, grant_of, thread};
 use crate::plan::{period_of, plan, resolve};
 
 /// How long an open waits for its thread to open the client.
@@ -134,21 +134,15 @@ impl<A: Api> Host for HostOf<A> {
 
     fn open(&self, req: &OpenRequest, process: Box<dyn Process>) -> Result<Stream, OpenError> {
         let plan = plan(&*self.api, req)?;
-        let device = DeviceId(plan.id.clone());
         let flags = Arc::new(Flags::default());
         let (ready_tx, ready_rx) = sync_channel::<Result<Opened, OpenError>>(1);
         let (go_tx, go_rx) = sync_channel::<Option<Runner>>(1);
         let t = {
-            let (api, plan, flags, device, role) = (
-                self.api.clone(),
-                plan.clone(),
-                flags.clone(),
-                device.clone(),
-                req.role,
-            );
+            let (api, plan, flags, req) =
+                (self.api.clone(), plan.clone(), flags.clone(), req.clone());
             std::thread::Builder::new()
                 .name("aethergate-wasapi-capture".into())
-                .spawn(move || thread(api, plan, role, device, flags, ready_tx, go_rx))
+                .spawn(move || thread(api, plan, req, flags, ready_tx, go_rx))
                 .map_err(|e| OpenError::Backend {
                     code: 0,
                     text: format!("the capture thread: {e}"),
@@ -176,22 +170,7 @@ impl<A: Api> Host for HostOf<A> {
                 });
             }
         };
-        let mut granted = Granted::new(
-            device,
-            Direction::Input,
-            plan.shape.rate,
-            plan.period_frames,
-            plan.channels,
-            plan.shape.format.sample_format(),
-        );
-        granted.max_frames_per_call = plan.period_frames;
-        granted.fallback = plan.fallback.clone();
-        granted.role = opened.role;
-        granted.latency.buffer_frames = Some(opened.buffer_frames);
-        granted.latency.input_device_frames = Some(plan.period_frames);
-        granted.server_mediated = Some(true);
-        // A shared-mode capture client runs on its own engine period, never in one IO cycle with an output.
-        granted.shared_cycle = Some(false);
+        let granted = grant_of(&plan, opened.buffer_frames, opened.role);
         let runner = Runner::new(process, &granted, lock(&self.sink).clone());
         let (counters, stopped, poisoned, control) = (
             runner.counters(),
@@ -200,6 +179,7 @@ impl<A: Api> Host for HostOf<A> {
             runner.control(),
         );
         let ended = runner.ended();
+        let (runner_current, runner_held) = (runner.current(), runner.held());
         if go_tx.send(Some(runner)).is_err() {
             let _ = t.join();
             return Err(OpenError::Backend {
@@ -207,12 +187,42 @@ impl<A: Api> Host for HostOf<A> {
                 text: "the capture thread ended before starting".into(),
             });
         }
+        let (current, held) = (runner_current, runner_held);
+        // A stream that follows the system default has its own look at it, as often as the device watch: the capture
+        // loop reads one flag and never asks the system anything.
+        let follows = matches!(req.on_change, OnChange::Recreate { .. })
+            && req.device == DeviceChoice::Default;
+        let (quit_tx, quit_rx) = sync_channel::<()>(1);
+        let default_watch = if follows {
+            let (api, flags, mut seen) = (self.api.clone(), flags.clone(), Some(plan.id.clone()));
+            std::thread::Builder::new()
+                .name("aethergate-wasapi-default".into())
+                .spawn(move || {
+                    while quit_rx.recv_timeout(WATCH_EVERY) == Err(RecvTimeoutError::Timeout) {
+                        let Ok(now) = api.default_endpoint() else {
+                            continue;
+                        };
+                        if now != seen {
+                            flags.moved.store(true, Ordering::Release);
+                            seen = now;
+                        }
+                    }
+                })
+                .ok()
+        } else {
+            None
+        };
         let pause_flags = flags.clone();
         Ok(Stream::new(granted, counters, stopped, poisoned, move || {
             flags.stop.store(true, Ordering::Release);
+            drop(quit_tx);
             let _ = t.join();
+            if let Some(w) = default_watch {
+                let _ = w.join();
+            }
         })
         .reporting_end(ended)
+        .regranting(current, held)
         .pausing(move |paused| {
             control.set_paused(paused);
             pause_flags.paused.store(paused, Ordering::Release);
