@@ -1,0 +1,14 @@
+[package]
+name = "ios-lifecycle-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[workspace]
+
+[dependencies]
+aethergate = { path = "../../crates/aethergate" }
+aethergate-ios = { path = "../../crates/aethergate-ios", features = ["tap"] }

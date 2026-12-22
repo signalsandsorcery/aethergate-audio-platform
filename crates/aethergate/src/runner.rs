@@ -339,8 +339,9 @@ pub struct RunnerControl {
 
 impl RunnerControl {
     /// A change that arrives while a recreate runs: kept, the latest wins, for the running recreate to take. False
-    /// (nothing kept) when no recreate is running.
-    pub(crate) fn defer(&self, event: Event) -> bool {
+    /// (nothing kept) when no recreate is running; the caller then starts one ([`recreate_or_break`]) on a thread
+    /// that may block. Never blocks, so a backend calls it on the thread its OS notices arrive on.
+    pub fn defer(&self, event: Event) -> bool {
         if !self.recreating.load(Ordering::Acquire) {
             return false;
         }

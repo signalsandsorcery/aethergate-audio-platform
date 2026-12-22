@@ -22,6 +22,27 @@
   default, is still there, or went away). Several notices of one move make one recreate. A notice that arrives before
   the loss of the device that caused it is read as that loss, so `AfterLoss::Hold` holds whichever notice the OS posts
   first.
+- `aethergate-ios`: the recreate wiring, in `aethergate_ios::recreate`. `action_for` reads an `AVAudioSession` notice
+  for a stream: a route whose device went away, or a media services reset, is `Event::Lost`; any other route change is
+  an `Event::Changed` when the rate, channel count or IO buffer differs from the grant, and nothing when they are the
+  same; an interruption pauses and resumes the same unit and is never a recreate. `recreate::open` runs a stream over a
+  `RemoteIo` (the `AudioUnit` and session calls a binding supplies), with `Notices::post` for the binding's
+  notification observers, which never blocks the thread a notice arrives on. A change that arrives during an
+  interruption waits for the resume. Each start of a unit gets its own `Render`, so a late call from a unit that was
+  stopped, replaced or closed is given silence and counted (`Opened::stale_calls`).
+- `aethergate-ios` plays: `IosHost::open` opens a `RemoteIO` output unit under an `AVAudioSession` in the playback
+  category, and every stream runs through `recreate::open`. Output only, stereo, at the session's own rate: a unit
+  that would resample is refused before a callback is admitted. The callback takes no lock and allocates nothing; a
+  close waits for the callbacks inside. The session's interruption, route change and media services reset
+  notifications reach every open stream; `Stream::resume` (Play) also ends an interruption the OS left standing, and
+  a start after a pause or an interruption carries no clock flag. `Host::watch`, input and choosing the buffer size
+  are not there yet; off iOS every open is refused. Two probes build an app around it (`probes/ios-output` runs
+  `contract::all`; `probes/ios-lifecycle` runs pause, resume and another app taking the session). Run in the iOS
+  simulator only (iPhone 16, iOS 18.2, on 2026-12-22), never on a device.
+- `aethergate-coreaudio`: the example `silent_check` runs `contract::all`, two seconds of callback cadence, pause and
+  resume, close and 20 open and close cycles on the real default output and writes only zeros, so nothing is heard.
+- `runner::RunnerControl::defer` is public, so a backend's notification thread can hand a change to a recreate that is
+  already running without blocking.
 - `DeviceInfo::default_for`: the directions a device is the host's default for (CoreAudio and the fake host), so a
   duplex device that is the default output beside another default input is told apart without opening anything.
 - `DeviceSettings::shared_cycle` and `DeviceSettings::server_mediated`, read without opening (CoreAudio and WASAPI), so
