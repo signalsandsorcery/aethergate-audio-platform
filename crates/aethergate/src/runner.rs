@@ -272,10 +272,16 @@ impl Runner {
                 catch_unwind(AssertUnwindSafe(|| process.process(&mut io))).is_ok()
             };
             if !ok {
-                Counters::bump(&self.counters.panics);
-                output[o0..out_len].fill(0.0);
+                // Poisoned first, counted last: whoever sees the panic counted sees the flag and a zeroed block.
+                if cfg!(mutant_runner_count_first) {
+                    self.counters.panics.fetch_add(1, Ordering::Release);
+                }
                 if !cfg!(mutant_runner_no_poison) {
                     self.poisoned.store(true, Ordering::Release);
+                }
+                output[o0..out_len].fill(0.0);
+                if !cfg!(mutant_runner_count_first) {
+                    self.counters.panics.fetch_add(1, Ordering::Release);
                 }
                 return;
             }
@@ -769,6 +775,36 @@ mod tests {
         assert!(out.iter().all(|s| *s == 1.0));
         assert_eq!(r.counters().splits.load(Ordering::Relaxed), 1);
         assert_eq!(r.counters().frames.load(Ordering::Relaxed), 150);
+    }
+
+    /// Whoever sees a panic counted also sees the stream poisoned: the flag is set before the count
+    /// (`--cfg mutant_runner_count_first` fails this). The delivery is large, so zeroing the rest of it takes
+    /// milliseconds: with the count first, a watcher sees the count long before the flag.
+    #[test]
+    fn a_counted_panic_is_already_poisoned() {
+        let (p, _calls) = rec(Some(1));
+        let mut r = Runner::new(p, &granted(64), None);
+        let (counters, poisoned) = (r.counters(), r.poisoned());
+        let watching = Arc::new(AtomicBool::new(false));
+        let started = watching.clone();
+        let watcher = std::thread::spawn(move || {
+            started.store(true, Ordering::Release);
+            while counters.panics.load(Ordering::Acquire) == 0 {
+                std::hint::spin_loop();
+            }
+            poisoned.load(Ordering::Acquire)
+        });
+        while !watching.load(Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+        let frames = 1 << 22;
+        let mut out = vec![0.5f32; frames * 2];
+        r.run(frames, &mut out, &[], t(1));
+        assert!(
+            watcher.join().unwrap(),
+            "the panic was counted before the stream was poisoned"
+        );
+        assert!(out.iter().all(|s| *s == 0.0), "the delivery is zeroed");
     }
 
     /// A panic poisons the stream: that call's output is zeroed, and every later call is silence with `process`
