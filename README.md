@@ -4,14 +4,14 @@
 
 **The audio device layer, plus meters other processes can read.**
 
-Aethergate is the component that connects an engine to real audio hardware (and to a fake device for tests), and is
-part of **Signals & Sorcery**, an ecosystem of Rust audio components for building high-performance audio applications
-and DAWs.
+Aethergate is the component that connects an engine to real audio hardware (and to a fake device for tests). It is part of
+[Signals & Sorcery](https://signalsandsorcery.com/), a platform for creating and playing interactive music, and one of the open-source audio
+components its apps are built from. It works on its own in your application.
 
 **Status: early code.** The portable device interface, the simulated devices, output on macOS, Linux and Windows, and input on
-macOS and Windows are here. The meters are not yet. Nothing is on crates.io, and names may still change.
+macOS and Windows are here. The meters are not yet. Version 0.1.0 of the crates is on crates.io, and names may still change.
 
-**Documentation:** [signalsandsorcery.com/components/aethergate-audio-platform](https://signalsandsorcery.com/components/aethergate-audio-platform/) · [all twelve components](https://signalsandsorcery.com/components/) · [for agents](https://signalsandsorcery.com/#for-agents) · [llms.txt](https://signalsandsorcery.com/llms.txt)
+**Documentation:** [signalsandsorcery.com/components/aethergate-audio-platform](https://signalsandsorcery.com/components/aethergate-audio-platform/) · [all components](https://signalsandsorcery.com/components/) · [for agents](https://signalsandsorcery.com/#for-agents) · [llms.txt](https://signalsandsorcery.com/llms.txt)
 
 [Grimoire](https://github.com/signalsandsorcery/grimoire-daw-engine) is the GitHub entry point for the
 ecosystem. [Studio](https://github.com/signalsandsorcery/studio) is the desktop DAW.
@@ -218,9 +218,14 @@ What Aethergate deliberately doesn't do:
 
 ## The Signals & Sorcery components
 
-Signals & Sorcery is an ecosystem of twelve Rust audio components ([signalsandsorcery.com](https://signalsandsorcery.com)). Each one is useful on its own, and together they
-make a complete engine for audio applications and DAWs. Components meet at small published interfaces (traits, plain
-data types, a wire protocol and documented file formats), never at each other's internals, so any one of them can be
+Signals & Sorcery is a platform for creating and playing interactive music
+([signalsandsorcery.com](https://signalsandsorcery.com)). An artist writes a song in the desktop app and exports one
+`.sasplay` file, and a listener chooses a path through it in the Minstrel player. The desktop app ships today as Studio
+(Lab is its planned name) and exports linear audio. Interactive export and the player are in development.
+
+The apps are built from the open-source components below. Each one is useful on its own, and together they make a
+complete engine for audio applications and DAWs. Components meet at small published interfaces (traits, plain data
+types, a wire protocol and documented file formats), never at each other's internals, so any one of them can be
 replaced by another crate or by your own code.
 
 | Component | Repository | Role |
@@ -237,6 +242,12 @@ replaced by another crate or by your own code.
 | [Grimoire](https://signalsandsorcery.com/components/grimoire-daw-engine/) | [grimoire-daw-engine](https://github.com/signalsandsorcery/grimoire-daw-engine) | The assembled engine and its headless JSON-RPC protocol |
 | [Familiar](https://signalsandsorcery.com/components/familiar-plugin-sdk/) | [familiar-plugin-sdk](https://github.com/signalsandsorcery/familiar-plugin-sdk) | An SDK for plugins and panels that extend a Signals & Sorcery engine |
 | [Glyphwork](https://signalsandsorcery.com/components/glyphwork-audio-ui/) | [glyphwork-audio-ui](https://github.com/signalsandsorcery/glyphwork-audio-ui) | Audio UI widgets: meters, knobs, faders, waveforms |
+
+The interactive side has its own repositories.
+[Wayfinder](https://github.com/signalsandsorcery/wayfinder-interactive-music) chooses and times the change from one
+part of a song to the next, [Minstrel](https://github.com/signalsandsorcery/minstrel-audio-player) is the player
+prototype, and the [`.sasplay` contract](https://github.com/signalsandsorcery/runepact-contract) defines the file
+between them.
 
 Dependencies point down, never up. A component may depend on components in the rows below it, never on one above
 it, and most need far less than everything below them.
