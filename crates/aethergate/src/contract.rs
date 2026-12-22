@@ -323,6 +323,10 @@ pub fn a_panic_poisons<H: Host>(host: &H, e: &Expect) {
 ///
 /// The app asked for this stop, so the first call after it is not a gap: it carries no [`DISCONTINUITY`] and no
 /// lost frames. That flag is for a gap nobody announced.
+///
+/// The same holds for a stop the system announces ([`crate::Event::Interrupted`], then [`crate::Event::Resumed`]).
+/// A host cannot be made to interrupt through [`Host`], so that case stays a test of each backend, on its own
+/// scripted device.
 pub fn pauses_and_resumes<H: Host>(host: &H, e: &Expect) {
     let name = host.name();
     let mut r = e.request();
