@@ -7,16 +7,29 @@
 //!   device without `f32` is driven in 32- or 16-bit integers, converted inside the call's realtime scope.
 //! - **The thread** is cpal's. Its first call is the *priming call*: it touches the thread-locals the callback reads
 //!   (`runecraft_rt::alloc_guard::prime_thread`), asks runecraft-rt for the realtime class the open asked for, writes
-//!   silence and returns; the outcome is the grant's [`aethergate::RoleReport`]. cpal's own `realtime` feature is not
-//!   used, so every backend has one grant policy.
+//!   silence and returns; the outcome is the grant's [`aethergate::RoleReport`]. A grant reported before that call
+//!   (an open whose first call is late, every [`aethergate::Event::Regranted`]) says
+//!   [`aethergate::RoleReport::Pending`], and the outcome is announced once when it is known
+//!   ([`aethergate::Change::Role`]). cpal's own `realtime` feature is not used, so every backend has one grant policy.
 //! - **Every later call** goes through [`aethergate::runner::Runner`] (calls split to the grant, the realtime scopes,
 //!   panic poisoning), into a scratch buffer allocated at open.
 //! - **Errors** arrive on cpal's error callback, never the realtime one: an xrun is counted in `starved` and marks the
 //!   next call's [`aethergate::DISCONTINUITY`]. On an input stream it also counts in `input_discontinuities`, and the
 //!   call says how many frames are missing ([`aethergate::IoTime::lost_frames`]), worked out from the capture times on
-//!   both sides of the gap and marked [`aethergate::LOST_ESTIMATED`]. A lost or invalidated device stops the stream and posts
-//!   [`aethergate::Event::Lost`], as any other error does on WASAPI (it ended the stream there); a refused promotion
-//!   counts in `role_lost`.
+//!   both sides of the gap and marked [`aethergate::LOST_ESTIMATED`]. A refused promotion counts in `role_lost`. A
+//!   stream cpal ended (a device not available, a stream invalidated) is handed to the stream's owner thread, which
+//!   asks the system where the device stands at that moment: gone, the stream's grant is broken with
+//!   [`aethergate::Event::Lost`]; still listed, its settings changed under the stream,
+//!   [`aethergate::Event::ResetRequest`]. Any other error on WASAPI ended the stream there and is a loss.
+//! - **A broken grant** ends the stream or opens it again, as [`aethergate::OnChange`] says, by the sequence every
+//!   backend shares ([`aethergate::runner::recreate_or_break`]). Opening again happens on the owner thread: the old
+//!   cpal stream is dropped (which returns after its call in flight), the device is looked up and negotiated again,
+//!   a new cpal stream is built, and the stream's runner, with the app's `Process`, moves to it. The callback's part
+//!   is to take the runner from a slot on its first call and give it back when its cpal stream is dropped; no later
+//!   call does anything new. A stream that follows the system default looks at it every 500 ms.
+//! - **Windows: the system default is opened by its id.** cpal ends a stream opened through its default-device handle
+//!   when the default moves; opened by id, a stream that does not follow the default stays on its device, as
+//!   [`aethergate::OnChange::Stop`] promises, and one that does is moved by this backend.
 //! - **A stream** lives on its own owner thread (a cpal stream is not `Send` everywhere); closing it drops the cpal
 //!   stream there, which returns only after the callback in flight, so nothing is called after `close`.
 //! - **A device that dies without a word** (a sound server that was killed) stops calling. The owner thread notices
@@ -46,14 +59,15 @@
 #![forbid(unsafe_code)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
-use aethergate::runner::{Runner, RunnerControl};
+use aethergate::runner::{Reopen, Runner, RunnerControl, Standing, recreate_or_break};
 use aethergate::{
     Change, Configure, Counters, DISCONTINUITY, DeviceChoice, DeviceId, DeviceInfo, DeviceSettings,
-    Direction, Event, EventSink, Granted, Host, HostError, IoTime, LOST_ESTIMATED, Mode, OpenError,
-    OpenRequest, Process, RoleReport, SampleFormat, Stream, ThreadClass, Transport, Want, Watch,
+    Direction, Event, EventSink, Granted, Host, HostError, IoTime, LOST_ESTIMATED, Mode, OnChange,
+    OpenError, OpenRequest, Process, RoleReport, SampleFormat, Stream, ThreadClass, Transport,
+    Want, Watch,
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SizedSample};
@@ -101,7 +115,12 @@ pub struct CpalHost {
     host: cpal::Host,
     name: String,
     events: Arc<Mutex<Option<EventSink>>>,
+    remake: Remake,
 }
+
+/// How the backend's own threads (a watch, a stream's owner) get a cpal host of their own: a cpal host cannot be
+/// cloned or shared. `None` when this host cannot be made a second time.
+type Remake = Arc<dyn Fn() -> Option<cpal::Host> + Send + Sync>;
 
 impl std::fmt::Debug for CpalHost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -123,42 +142,100 @@ impl CpalHost {
         CpalHost::from_cpal(cpal::default_host())
     }
 
-    /// Another cpal host: one the application chose, or a custom one.
+    /// Another cpal host: one the application chose, or a custom one. A stream's own thread makes the host again
+    /// from its id when it has to open the device again ([`aethergate::OnChange::Recreate`]); a custom host cannot
+    /// be made from an id, so give one through [`CpalHost::from_factory`] if its streams are to be recreated.
     pub fn from_cpal(host: cpal::Host) -> CpalHost {
+        let id = host.id();
+        CpalHost::with(host, Arc::new(move || cpal::host_from_id(id).ok()))
+    }
+
+    /// A cpal host this backend can make again on its own threads: `make` is called once here, once for a device
+    /// watch, and once by each stream that has to open its device again.
+    pub fn from_factory(make: impl Fn() -> cpal::Host + Send + Sync + 'static) -> CpalHost {
+        CpalHost::with(make(), Arc::new(move || Some(make())))
+    }
+
+    fn with(host: cpal::Host, remake: Remake) -> CpalHost {
         let name = format!("cpal-{:?}", host.id()).to_lowercase();
         CpalHost {
             host,
             name,
             events: Arc::new(Mutex::new(None)),
+            remake,
         }
     }
+}
 
-    fn find(&self, choice: &DeviceChoice, direction: Direction) -> Result<cpal::Device, OpenError> {
-        #[cfg(all(target_os = "linux", feature = "jack"))]
-        if let DeviceChoice::Id(id) = choice
-            && is_jack(id)
-        {
-            return jack_host()
-                .ok_or(OpenError::NoSuchDevice)?
-                .devices()
-                .map_err(|e| backend(e.to_string()))?
-                .find(|d| id_of(d).as_ref() == Some(id))
-                .ok_or(OpenError::NoSuchDevice);
-        }
-        match choice {
-            DeviceChoice::Default => match direction {
-                Direction::Output => self.host.default_output_device(),
-                _ => self.host.default_input_device(),
+/// The device an open means, on `host`.
+///
+/// Windows: the system default is opened through its id, as a device chosen by id is. cpal ends a stream opened
+/// through its own default-device handle as soon as the system default moves; opened by id, the stream stays where it
+/// is and [`aethergate::OnChange`] decides whether it follows. `--cfg mutant_cpal_default_by_handle` opens through the
+/// handle: the default-move tests fail.
+fn find(
+    host: &cpal::Host,
+    choice: &DeviceChoice,
+    direction: Direction,
+) -> Result<cpal::Device, OpenError> {
+    #[cfg(all(target_os = "linux", feature = "jack"))]
+    if let DeviceChoice::Id(id) = choice
+        && is_jack(id)
+    {
+        return jack_host()
+            .ok_or(OpenError::NoSuchDevice)?
+            .devices()
+            .map_err(|e| backend(e.to_string()))?
+            .find(|d| id_of(d).as_ref() == Some(id))
+            .ok_or(OpenError::NoSuchDevice);
+    }
+    let by_id = |id: &DeviceId| {
+        host.devices()
+            .map_err(|e| backend(e.to_string()))
+            .map(|mut all| all.find(|d| id_of(d).as_ref() == Some(id)))
+    };
+    match choice {
+        DeviceChoice::Default => {
+            let handle = match direction {
+                Direction::Output => host.default_output_device(),
+                _ => host.default_input_device(),
             }
-            .ok_or(OpenError::NoDevice),
-            DeviceChoice::Id(id) => self
-                .host
-                .devices()
-                .map_err(|e| backend(e.to_string()))?
-                .find(|d| id_of(d).as_ref() == Some(id))
-                .ok_or(OpenError::NoSuchDevice),
-            _ => Err(OpenError::NoSuchDevice),
+            .ok_or(OpenError::NoDevice)?;
+            if cfg!(windows)
+                && !cfg!(mutant_cpal_default_by_handle)
+                && let Some(id) = id_of(&handle)
+                && let Ok(Some(listed)) = by_id(&id)
+            {
+                return Ok(listed);
+            }
+            Ok(handle)
         }
+        DeviceChoice::Id(id) => by_id(id)?.ok_or(OpenError::NoSuchDevice),
+        _ => Err(OpenError::NoSuchDevice),
+    }
+}
+
+/// The id of the system default for `direction`, now.
+fn default_id(host: &cpal::Host, direction: Direction) -> Option<DeviceId> {
+    match direction {
+        Direction::Output => host.default_output_device(),
+        _ => host.default_input_device(),
+    }
+    .and_then(|d| id_of(&d))
+}
+
+/// Where device `id` stands now, read from the system at the call.
+fn standing_of(host: &cpal::Host, id: &DeviceId, direction: Direction) -> Standing {
+    let listed = host
+        .devices()
+        .map(|mut all| all.any(|d| id_of(&d).as_ref() == Some(id)))
+        .unwrap_or(false);
+    if !listed {
+        Standing::Gone
+    } else if default_id(host, direction).as_ref() == Some(id) {
+        Standing::Default
+    } else {
+        Standing::Other
     }
 }
 
@@ -468,13 +545,17 @@ fn promote(role: ThreadClass, rate: u32, period: u32) -> RoleReport {
     }
 }
 
-/// What cpal's error callback reaches (from cpal's error path, never the realtime callback).
+/// What cpal's error callback reaches (from cpal's error path, never the realtime callback). An error that ended the
+/// cpal stream is handed to the stream's owner thread, which decides what becomes of the stream.
 struct ErrorPath {
     counters: Arc<Counters>,
     control: RunnerControl,
     discontinuity: Arc<AtomicBool>,
-    device: DeviceId,
     direction: Direction,
+    /// The stream's owner thread.
+    owner: mpsc::Sender<Ask>,
+    /// Which of the stream's builds this is ([`Device::build`]).
+    build: u64,
 }
 
 impl ErrorPath {
@@ -489,15 +570,23 @@ impl ErrorPath {
                 }
                 self.discontinuity.store(true, Ordering::Release);
             }
+            // The device went away, or its settings changed under the stream (cpal reports both the same way): the
+            // owner thread asks the system which.
             cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated => {
-                self.control.break_grant(Event::Lost(self.device.clone()));
+                let _ = self.owner.send(Ask::Broke {
+                    lost: false,
+                    build: self.build,
+                });
             }
             cpal::ErrorKind::DeviceChanged => self.control.notify(Event::DefaultChanged {
                 direction: self.direction,
             }),
             cpal::ErrorKind::RealtimeDenied => Counters::bump(&self.counters.role_lost),
             _ if ends_stream(cfg!(windows)) => {
-                self.control.break_grant(Event::Lost(self.device.clone()));
+                let _ = self.owner.send(Ask::Broke {
+                    lost: true,
+                    build: self.build,
+                });
             }
             _ => {}
         }
@@ -613,7 +702,12 @@ impl Pace for RealPace {
 
 /// One stream's callback state, shared by the output and input closures.
 struct Callback {
-    runner: Runner,
+    /// The stream's runner, once this callback has taken it from `slot`. One cpal stream is built for every open of
+    /// the device, and the runner outlives them all.
+    runner: Option<Runner>,
+    /// Where the runner waits while no callback holds it: the owner thread puts it there before the device starts,
+    /// and this callback gives it back when its cpal stream is dropped.
+    slot: Arc<Mutex<Option<Runner>>>,
     channels: usize,
     rate: u32,
     period: u32,
@@ -659,8 +753,20 @@ impl Callback {
         };
         self.promoted = matches!(report, RoleReport::Realtime { .. });
         let _ = self.role_tx.try_send(report);
-        self.runner.prime(&mut self.scratch);
+        self.take_runner();
         true
+    }
+
+    /// Take the runner from the slot if it is there, and prime this thread for it. Never waits: a slot the owner
+    /// thread holds at this instant is tried again at the next call. Outside the realtime scope, and only until the
+    /// runner has arrived: a call that has its runner never comes here.
+    fn take_runner(&mut self) {
+        if let Ok(mut slot) = self.slot.try_lock()
+            && let Some(mut runner) = slot.take()
+        {
+            runner.prime(&mut self.scratch);
+            self.runner = Some(runner);
+        }
     }
 
     /// After a real call of `frames` frames, inside the realtime scope: the wall-clock check. On the trip (once) a
@@ -747,6 +853,13 @@ impl Callback {
             self.device_frame += frames as u64;
             return;
         }
+        // A device that calls before it was started has no runner yet: silence, and another look.
+        if self.runner.is_none() {
+            self.take_runner();
+            data.fill(T::EQUILIBRIUM);
+            self.device_frame += frames as u64;
+            return;
+        }
         // The whole call, the chunking and the conversion included, is realtime code (the runner's scope nests).
         let _rt = runecraft_rt::alloc_guard::RealtimeScope::enter();
         let cap = self.scratch.len() / ch;
@@ -755,7 +868,9 @@ impl Callback {
             let n = (frames - done).min(cap);
             let time = self.time(done);
             let scratch = &mut self.scratch[..n * ch];
-            self.runner.run(n, scratch, &[], time);
+            if let Some(runner) = self.runner.as_mut() {
+                runner.run(n, scratch, &[], time);
+            }
             // `--cfg mutant_cpal_chunk_offset_lost` writes every chunk at the call's start: the chunking test fails.
             let at = if cfg!(mutant_cpal_chunk_offset_lost) {
                 0
@@ -783,6 +898,11 @@ impl Callback {
             self.device_frame += frames as u64;
             return;
         }
+        if self.runner.is_none() {
+            self.take_runner();
+            self.device_frame += frames as u64;
+            return;
+        }
         let _rt = runecraft_rt::alloc_guard::RealtimeScope::enter();
         let cap = self.scratch.len() / ch;
         let mut done = 0;
@@ -802,11 +922,23 @@ impl Callback {
                 *s = f32::from_sample(*d);
             }
             let scratch = &self.scratch[..n * ch];
-            self.runner.run(n, &mut [], scratch, time);
+            if let Some(runner) = self.runner.as_mut() {
+                runner.run(n, &mut [], scratch, time);
+            }
             done += n;
         }
         self.device_frame += frames as u64;
         self.paced(frames);
+    }
+}
+
+impl Drop for Callback {
+    /// The cpal stream is being dropped, which is never inside a call: the runner goes back to the slot, where the
+    /// owner thread finds it.
+    fn drop(&mut self) {
+        if let Some(runner) = self.runner.take() {
+            *self.slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(runner);
+        }
     }
 }
 
@@ -853,12 +985,267 @@ where
     })
 }
 
+/// What every cpal stream built for one aethergate stream shares: one is built at the open and one more for every
+/// time the device is opened again.
+#[derive(Clone)]
+struct Wiring {
+    counters: Arc<Counters>,
+    control: RunnerControl,
+    slot: Arc<Mutex<Option<Runner>>>,
+    direction: Direction,
+    role: ThreadClass,
+    role_tx: mpsc::SyncSender<RoleReport>,
+    clockless: Arc<AtomicBool>,
+    /// Set by a pause, read by the callback's count of lost frames ([`Callback::lost`]).
+    was_paused: Arc<AtomicBool>,
+    owner: mpsc::Sender<Ask>,
+}
+
+/// Build the cpal stream for `plan` on `device`, not started, with a callback that takes the runner from the slot.
+fn build_for(
+    device: &cpal::Device,
+    id: &DeviceId,
+    plan: &Plan,
+    w: &Wiring,
+    build_no: u64,
+) -> Result<cpal::Stream, OpenError> {
+    let channels = usize::from(plan.channels);
+    let discontinuity = Arc::new(AtomicBool::new(false));
+    let cb = Callback {
+        runner: None,
+        slot: w.slot.clone(),
+        channels,
+        rate: plan.rate,
+        period: plan.period,
+        role: w.role,
+        role_tx: w.role_tx.clone(),
+        primed: false,
+        scratch: vec![0.0; plan.period as usize * channels * SCRATCH_PERIODS],
+        device_frame: 0,
+        device_ns: None,
+        // A stream opened again starts here: the time without a device is a regrant, not a loss.
+        recorded_until: None,
+        was_paused: w.was_paused.clone(),
+        discontinuity: discontinuity.clone(),
+        t0: Instant::now(),
+        counters: w.counters.clone(),
+        promoted: false,
+        server_thread: is_jack(id),
+        clock: ClockWatch::new(plan.rate),
+        pace: Box::new(RealPace { t0: Instant::now() }),
+        clockless: w.clockless.clone(),
+    };
+    let errors = ErrorPath {
+        counters: w.counters.clone(),
+        control: w.control.clone(),
+        discontinuity,
+        direction: w.direction,
+        owner: w.owner.clone(),
+        build: build_no,
+    };
+    let config = cpal::StreamConfig {
+        channels: plan.channels,
+        sample_rate: plan.rate,
+        buffer_size: cpal::BufferSize::Fixed(plan.period),
+    };
+    match plan.format {
+        cpal::SampleFormat::I32 => build::<i32>(device, w.direction, &config, cb, errors),
+        cpal::SampleFormat::I16 => build::<i16>(device, w.direction, &config, cb, errors),
+        _ => build::<f32>(device, w.direction, &config, cb, errors),
+    }
+}
+
+/// What an open of `plan` on device `id` grants. The thread's class is settled by the stream's first call, which
+/// comes later: until then it is [`RoleReport::Pending`].
+fn grant_of(id: &DeviceId, direction: Direction, plan: &Plan) -> Granted {
+    let format = match plan.format {
+        cpal::SampleFormat::I32 => SampleFormat::I32,
+        cpal::SampleFormat::I16 => SampleFormat::I16,
+        _ => SampleFormat::F32,
+    };
+    let mut granted = Granted::new(
+        id.clone(),
+        direction,
+        plan.rate,
+        plan.period,
+        plan.channels,
+        format,
+    );
+    granted.fallback = plan.fallback.clone();
+    granted.role = RoleReport::Pending;
+    granted.latency.buffer_frames = Some(plan.period);
+    granted
+}
+
+/// One stream's device, on the stream's owner thread: the cpal stream it runs on now, and the steps
+/// [`recreate_or_break`] takes to open it again. Nothing here is reached from the callback.
+struct Device {
+    remake: Remake,
+    /// This thread's own cpal host, made when the device is first looked up again.
+    host: Option<cpal::Host>,
+    wiring: Wiring,
+    stopped: Arc<AtomicBool>,
+    closing: Arc<AtomicBool>,
+    /// The cpal stream that runs now.
+    stream: Option<cpal::Stream>,
+    /// The cpal stream opened again and not started yet, with what it was negotiated to.
+    next: Option<(cpal::Stream, Plan)>,
+    /// The device the last open was on, started or not.
+    on: DeviceId,
+    plan: Plan,
+    /// Counts the cpal streams built, so an error from one already replaced is told apart.
+    build: u64,
+    paused: bool,
+    /// The runner of an ended stream, kept until the close.
+    parked: Option<Runner>,
+    /// A new cpal stream was started: the owner's stall watch starts over.
+    restarted: bool,
+}
+
+impl Device {
+    fn host(&mut self) -> Option<&cpal::Host> {
+        if self.host.is_none() {
+            self.host = (self.remake)();
+        }
+        self.host.as_ref()
+    }
+
+    /// The system default for this stream's direction, now. `None` when this thread has no host to ask.
+    fn default_now(&mut self) -> Option<Option<DeviceId>> {
+        let direction = self.wiring.direction;
+        self.host().map(|h| default_id(h, direction))
+    }
+
+    fn runner_from_slot(&self) -> Option<Runner> {
+        self.wiring
+            .slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+}
+
+impl Reopen for Device {
+    fn stop(&mut self) -> Option<Runner> {
+        if self.closing.load(Ordering::Acquire) || self.stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        // Dropping a cpal stream returns only after its call in flight, and can block for ever inside the system's
+        // audio library on a device that died. A stream must never look alive while it is stuck there: past
+        // `CLOSE_WAIT` it is ended as lost, from a thread that is not stuck.
+        let (done, waited) = mpsc::sync_channel::<()>(1);
+        let (control, id) = (self.wiring.control.clone(), self.on.clone());
+        let watchdog = std::thread::Builder::new()
+            .name("aethergate-cpal-stop".into())
+            .spawn(move || {
+                if waited.recv_timeout(CLOSE_WAIT) == Err(mpsc::RecvTimeoutError::Timeout) {
+                    control.break_grant(Event::Lost(id));
+                }
+            });
+        drop(self.stream.take());
+        let _ = done.send(());
+        if let Ok(w) = watchdog {
+            let _ = w.join();
+        }
+        // The callback gave the runner back as it was dropped (or never took it).
+        let runner = self.runner_from_slot();
+        if self.stopped.load(Ordering::Acquire) {
+            self.parked = runner;
+            return None;
+        }
+        if runner.is_none() {
+            // A host that drops its callback later than its stream: nothing can be opened again without the runner.
+            self.wiring
+                .control
+                .break_grant(Event::Lost(self.on.clone()));
+        }
+        runner
+    }
+
+    fn open(&mut self, req: &OpenRequest) -> Result<Granted, OpenError> {
+        self.next = None;
+        let direction = self.wiring.direction;
+        if self.host.is_none() {
+            self.host = (self.remake)();
+        }
+        let Some(host) = self.host.as_ref() else {
+            return Err(backend(
+                "this cpal host cannot be made again on the stream's thread (CpalHost::from_factory gives one that can)",
+            ));
+        };
+        let device = find(host, &req.device, direction)?;
+        let id = id_of(&device).ok_or_else(|| backend("a device without an id"))?;
+        let plan = negotiate(req, &Offer::of(&device, direction)?)?;
+        self.build += 1;
+        let stream = build_for(&device, &id, &plan, &self.wiring, self.build)?;
+        let granted = grant_of(&id, direction, &plan);
+        self.on = id;
+        self.next = Some((stream, plan));
+        Ok(granted)
+    }
+
+    fn discard(&mut self) {
+        self.next = None;
+    }
+
+    fn start(&mut self, runner: Runner) {
+        *self
+            .wiring
+            .slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(runner);
+        let Some((stream, plan)) = self.next.take() else {
+            return;
+        };
+        // A stream the app has paused stays paused on its new device; `resume` starts it.
+        // (`--cfg mutant_cpal_reopen_unpauses` starts it: tests/recreate.rs's paused test fails.)
+        let started = if self.paused && !cfg!(mutant_cpal_reopen_unpauses) {
+            let _ = stream.pause();
+            Ok(())
+        } else {
+            stream.play()
+        };
+        self.plan = plan;
+        self.stream = Some(stream);
+        self.restarted = true;
+        if started.is_err() {
+            self.wiring
+                .control
+                .break_grant(Event::Lost(self.on.clone()));
+        }
+    }
+
+    fn park(&mut self, runner: Runner) {
+        self.parked = Some(runner);
+    }
+
+    fn standing(&mut self) -> Standing {
+        let (id, direction) = (self.on.clone(), self.wiring.direction);
+        match self.host() {
+            Some(host) => standing_of(host, &id, direction),
+            None => Standing::Gone,
+        }
+    }
+}
+
+/// The owner thread of the stream opened last, for the unit test that reports a broken stream on a real device.
+#[cfg(test)]
+static LAST_OWNER: Mutex<Option<mpsc::Sender<Ask>>> = Mutex::new(None);
+
 /// What the stream's handle asks of the owner thread.
 enum Ask {
     /// Pause or resume, and answer.
     Pause {
         pause: bool,
         done: mpsc::SyncSender<Result<(), HostError>>,
+    },
+    /// The cpal stream of build `build` ended with an error. `lost`: the error says the device is gone; otherwise the
+    /// owner asks the system whether the device is still there.
+    Broke {
+        /// The device is gone, whatever the device list says.
+        lost: bool,
+        /// The build the error came from: an error from a stream already replaced is dropped.
+        build: u64,
     },
     /// Drop the cpal stream.
     Close,
@@ -961,13 +1348,13 @@ impl Host for CpalHost {
 
     fn watch(&self, sink: EventSink) -> Result<Watch, HostError> {
         *self.events.lock().unwrap() = Some(sink.clone());
-        let id = self.host.id();
+        let remake = self.remake.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
         let thread = std::thread::Builder::new()
             .name("aethergate-cpal-watch".into())
             .spawn(move || {
-                let Ok(host) = cpal::host_from_id(id) else {
+                let Some(host) = remake() else {
                     return;
                 };
                 let snapshot = |h: &cpal::Host| {
@@ -1020,154 +1407,203 @@ impl Host for CpalHost {
             OpenError::Backend { code, text } => HostError::Backend { code, text },
             e => host_backend(e.to_string()),
         };
-        let device = self.find(device, direction).map_err(host_error)?;
+        let device = find(&self.host, device, direction).map_err(host_error)?;
         let offer = Offer::of(&device, direction).map_err(host_error)?;
         let plan = negotiate(&OpenRequest::new(direction), &offer).map_err(host_error)?;
         Ok(DeviceSettings::new(plan.rate, plan.period, plan.channels))
     }
 
     fn open(&self, req: &OpenRequest, process: Box<dyn Process>) -> Result<Stream, OpenError> {
-        let device = self.find(&req.device, req.direction)?;
+        let device = find(&self.host, &req.device, req.direction)?;
         let id = id_of(&device).ok_or_else(|| backend("a device without an id"))?;
         let plan = negotiate(req, &Offer::of(&device, req.direction)?)?;
-        let format = match plan.format {
-            cpal::SampleFormat::I32 => SampleFormat::I32,
-            cpal::SampleFormat::I16 => SampleFormat::I16,
-            _ => SampleFormat::F32,
-        };
-        let mut granted = Granted::new(
-            id.clone(),
-            req.direction,
-            plan.rate,
-            plan.period,
-            plan.channels,
-            format,
-        );
-        granted.fallback = plan.fallback.clone();
-        granted.role = RoleReport::Degraded {
-            reason: "pending: the stream's first call promotes its thread".into(),
-        };
-        granted.latency.buffer_frames = Some(plan.period);
+        let mut granted = grant_of(&id, req.direction, &plan);
         let runner = Runner::new(process, &granted, self.events.lock().unwrap().clone());
         let (counters, stopped, poisoned) =
             (runner.counters(), runner.stopped(), runner.poisoned());
-        let ended = runner.ended();
+        let (ended, current, held) = (runner.ended(), runner.current(), runner.held());
         let control = runner.control();
-        let (watched, closing, gate) = (control.clone(), stopped.clone(), control.clone());
-        let calls = counters.clone();
-        let mut stall = Stall::new(plan.rate, plan.period);
-        let discontinuity = Arc::new(AtomicBool::new(false));
-        let was_paused = Arc::new(AtomicBool::new(false));
+        let closing = Arc::new(AtomicBool::new(false));
         let (role_tx, role_rx) = mpsc::sync_channel::<RoleReport>(1);
-        let channels = usize::from(plan.channels);
-        let clockless = Arc::new(AtomicBool::new(false));
-        let (notice, notice_id, notice_sink) = (
-            clockless.clone(),
-            id.clone(),
-            self.events.lock().unwrap().clone(),
-        );
-        let cb = Callback {
-            runner,
-            channels,
-            rate: plan.rate,
-            period: plan.period,
-            role: req.role,
-            role_tx,
-            primed: false,
-            scratch: vec![0.0; plan.period as usize * channels * SCRATCH_PERIODS],
-            device_frame: 0,
-            device_ns: None,
-            recorded_until: None,
-            was_paused: was_paused.clone(),
-            discontinuity: discontinuity.clone(),
-            t0: Instant::now(),
-            counters: counters.clone(),
-            promoted: false,
-            server_thread: is_jack(&id),
-            clock: ClockWatch::new(plan.rate),
-            pace: Box::new(RealPace { t0: Instant::now() }),
-            clockless,
-        };
-        let errors = ErrorPath {
-            counters: counters.clone(),
-            control,
-            discontinuity,
-            device: id,
-            direction: req.direction,
-        };
-        let config = cpal::StreamConfig {
-            channels: plan.channels,
-            sample_rate: plan.rate,
-            buffer_size: cpal::BufferSize::Fixed(plan.period),
-        };
-        let direction = req.direction;
-        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), OpenError>>(1);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<Option<RoleReport>, OpenError>>(1);
         let (ask_tx, ask_rx) = mpsc::channel::<Ask>();
         let (closed_tx, closed_rx) = mpsc::sync_channel::<()>(1);
+        #[cfg(test)]
+        {
+            *LAST_OWNER.lock().unwrap_or_else(PoisonError::into_inner) = Some(ask_tx.clone());
+        }
+        let wiring = Wiring {
+            counters: counters.clone(),
+            control: control.clone(),
+            slot: Arc::new(Mutex::new(None)),
+            direction: req.direction,
+            role: req.role,
+            role_tx,
+            clockless: Arc::new(AtomicBool::new(false)),
+            was_paused: Arc::new(AtomicBool::new(false)),
+            owner: ask_tx.clone(),
+        };
+        let notice_sink = self.events.lock().unwrap().clone();
+        let (remake, req2) = (self.remake.clone(), req.clone());
+        let (ended_flag, closing2) = (stopped.clone(), closing.clone());
         let owner = std::thread::Builder::new()
             .name("aethergate-cpal-stream".into())
             .spawn(move || {
-                let built = match plan.format {
-                    cpal::SampleFormat::I32 => {
-                        build::<i32>(&device, direction, &config, cb, errors)
-                    }
-                    cpal::SampleFormat::I16 => {
-                        build::<i16>(&device, direction, &config, cb, errors)
-                    }
-                    _ => build::<f32>(&device, direction, &config, cb, errors),
-                };
-                let stream = match built {
+                let req = req2;
+                let stream = match build_for(&device, &id, &plan, &wiring, 0) {
                     Ok(s) => s,
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));
                         return;
                     }
                 };
+                // The runner waits in the slot; the stream's first call takes it.
+                *wiring.slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(runner);
                 if let Err(e) = stream.play() {
                     let _ = ready_tx.send(Err(backend(e.to_string())));
                     return;
                 }
-                let _ = ready_tx.send(Ok(()));
+                // The first call settles the thread's class; the open waits for it, a little.
+                let _ = ready_tx.send(Ok(role_rx.recv_timeout(FIRST_CALL_WAIT).ok()));
+                let (control, calls, clockless, was_paused) = (
+                    wiring.control.clone(),
+                    wiring.counters.clone(),
+                    wiring.clockless.clone(),
+                    wiring.was_paused.clone(),
+                );
+                let direction = wiring.direction;
+                // A stream that follows the system default looks at it itself, as often as a device watch does:
+                // cpal has no notice of a moved default that leaves the stream alone.
+                let follows = matches!(req.on_change, OnChange::Recreate { .. })
+                    && req.device == DeviceChoice::Default;
+                let mut default_seen = Some(id.clone());
+                let mut looked = Instant::now();
+                let mut stall = Stall::new(plan.rate, plan.period);
+                let device = Mutex::new(Device {
+                    remake,
+                    host: None,
+                    wiring,
+                    stopped: ended_flag.clone(),
+                    closing: closing2.clone(),
+                    stream: Some(stream),
+                    next: None,
+                    on: id,
+                    plan,
+                    build: 0,
+                    paused: false,
+                    parked: None,
+                    restarted: false,
+                });
+                let dev = || device.lock().unwrap_or_else(PoisonError::into_inner);
                 // Until `close` (or the handle's drop): then the cpal stream is dropped here, which returns only after
-                // its callback in flight. Meanwhile it posts the clockless notice the callback cannot (its sink is not
-                // realtime-safe).
-                let mut paused = false;
+                // its callback in flight. Meanwhile this thread is the stream's control thread: it pauses and resumes
+                // the device, decides what a broken stream becomes, follows the default, finds a device that stopped
+                // calling, and posts what the callback cannot (its sink is not realtime-safe).
                 loop {
                     match ask_rx.recv_timeout(OWNER_STEP) {
                         Ok(Ask::Pause { pause, done }) => {
-                            let result = if pause == paused {
+                            let mut d = dev();
+                            let result = if pause == d.paused {
                                 Ok(())
                             } else {
-                                set_paused(&stream, &gate, &was_paused, pause)
+                                match &d.stream {
+                                    Some(stream) => {
+                                        set_paused(stream, &control, &was_paused, pause)
+                                    }
+                                    None => {
+                                        control.set_paused(pause);
+                                        Ok(())
+                                    }
+                                }
                             };
                             if result.is_ok() {
-                                paused = pause;
+                                d.paused = pause;
                             }
                             let _ = done.send(result);
                             continue;
                         }
+                        Ok(Ask::Broke { lost, build }) => {
+                            // The cpal stream is dead. Still listed: its settings changed under it, so it is opened
+                            // again. Gone: lost. Read from the system now, never from an earlier notice.
+                            let event = {
+                                let mut d = dev();
+                                // `--cfg mutant_cpal_stale_error_kept` acts on a report from a stream already
+                                // replaced: tests/recreate.rs's two-errors test fails.
+                                if build != d.build && !cfg!(mutant_cpal_stale_error_kept) {
+                                    continue;
+                                }
+                                let id = d.on.clone();
+                                // `--cfg mutant_cpal_broke_always_lost` never asks: a rate change reads as a loss.
+                                if lost
+                                    || cfg!(mutant_cpal_broke_always_lost)
+                                    || d.standing() == Standing::Gone
+                                {
+                                    Event::Lost(id)
+                                } else {
+                                    Event::ResetRequest(id)
+                                }
+                            };
+                            recreate_or_break(&control, &device, &req, event);
+                        }
                         Ok(Ask::Close) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                     }
+                    if closing2.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if follows
+                        && looked.elapsed() >= WATCH_INTERVAL
+                        && !ended_flag.load(Ordering::Acquire)
+                    {
+                        looked = Instant::now();
+                        let now = dev().default_now();
+                        if let Some(now) = now {
+                            if now != default_seen {
+                                recreate_or_break(
+                                    &control,
+                                    &device,
+                                    &req,
+                                    Event::DefaultChanged { direction },
+                                );
+                            }
+                            default_seen = now;
+                        }
+                    }
+                    // The class of a thread that made its first call after its grant was reported.
+                    while let Ok(role) = role_rx.try_recv() {
+                        control.settle_role(role);
+                    }
+                    let (paused, id) = {
+                        let mut d = dev();
+                        if std::mem::take(&mut d.restarted) {
+                            stall = Stall::new(d.plan.rate, d.plan.period);
+                        }
+                        (d.paused, d.on.clone())
+                    };
                     let now = calls.read();
                     if stall.step(Instant::now(), now.callbacks + now.primes, paused) {
-                        watched.break_grant(Event::Lost(notice_id.clone()));
+                        recreate_or_break(&control, &device, &req, Event::Lost(id.clone()));
                     }
-                    if notice.swap(false, Ordering::AcqRel)
+                    if clockless.swap(false, Ordering::AcqRel)
                         && let Some(sink) = &notice_sink
                     {
                         sink.post(Event::Changed {
-                            id: notice_id.clone(),
+                            id,
                             what: Change::Other(CLOCKLESS_NOTICE.into()),
                         });
                     }
                 }
-                drop(stream);
+                let mut d = device.into_inner().unwrap_or_else(PoisonError::into_inner);
+                d.next = None;
+                // Returns after the call in flight; the callback hands its runner back as it goes.
+                drop(d.stream.take());
+                drop(d.runner_from_slot());
+                drop(d.parked.take());
                 let _ = closed_tx.send(());
             })
             .map_err(|e| backend(e.to_string()))?;
-        match ready_rx.recv() {
-            Ok(Ok(())) => {}
+        let role = match ready_rx.recv() {
+            Ok(Ok(role)) => role,
             Ok(Err(e)) => {
                 let _ = owner.join();
                 return Err(e);
@@ -1176,16 +1612,17 @@ impl Host for CpalHost {
                 let _ = owner.join();
                 return Err(backend("the stream's owner thread ended"));
             }
+        };
+        // No first call within the wait: the class stays pending, and the owner thread announces it when it is known.
+        if let Some(role) = role {
+            granted.role = role.clone();
+            current.lock().unwrap_or_else(PoisonError::into_inner).role = role;
         }
-        granted.role = role_rx
-            .recv_timeout(FIRST_CALL_WAIT)
-            .unwrap_or(RoleReport::Degraded {
-                reason: "no first call within 2 s: the thread's promotion is still pending".into(),
-            });
-        Ok(Stream::new(granted, counters, stopped, poisoned, {
+        Ok(Stream::new(granted, counters, stopped.clone(), poisoned, {
             let ask_tx = ask_tx.clone();
             move || {
                 // From here on every call writes silence, so a device that never lets go cannot reach the app.
+                stopped.store(true, Ordering::Release);
                 closing.store(true, Ordering::Release);
                 let _ = ask_tx.send(Ask::Close);
                 let wait = if cfg!(mutant_cpal_close_waits) {
@@ -1199,6 +1636,7 @@ impl Host for CpalHost {
             }
         })
         .reporting_end(ended)
+        .regranting(current, held)
         .pausing(move |pause| {
             let (done, answer) = mpsc::sync_channel(1);
             let gone = || host_backend("the device does not answer");
@@ -1338,12 +1776,14 @@ mod tests {
             SampleFormat::F32,
         );
         let runner = Runner::new(Box::new(Silent), &g, Some(sink));
+        let (owner, asked) = mpsc::channel();
         let e = ErrorPath {
             counters: runner.counters(),
             control: runner.control(),
             discontinuity: Arc::new(AtomicBool::new(false)),
-            device: DeviceId("d".into()),
             direction: Direction::Output,
+            owner,
+            build: 7,
         };
         e.on(cpal::ErrorKind::Xrun);
         assert_eq!(e.counters.read().starved, 1);
@@ -1354,12 +1794,29 @@ mod tests {
         );
         e.on(cpal::ErrorKind::RealtimeDenied);
         assert_eq!(e.counters.read().role_lost, 1);
-        e.on(cpal::ErrorKind::DeviceNotAvailable);
+        // A stream cpal ended goes to the owner thread, with the build it came from. The owner asks the system
+        // whether the device is still there and decides (tests/recreate.rs).
+        for kind in [
+            cpal::ErrorKind::DeviceNotAvailable,
+            cpal::ErrorKind::StreamInvalidated,
+        ] {
+            e.on(kind);
+            assert!(
+                matches!(
+                    asked.try_recv(),
+                    Ok(Ask::Broke {
+                        lost: false,
+                        build: 7
+                    })
+                ),
+                "{kind:?}"
+            );
+        }
         assert!(
-            runner.stopped().load(Ordering::Acquire),
-            "a lost device stops the stream"
+            !runner.stopped().load(Ordering::Acquire),
+            "the error path decides nothing"
         );
-        assert_eq!(rx.try_recv(), Ok(Event::Lost(DeviceId("d".into()))));
+        assert!(rx.try_recv().is_err());
         let recording = ErrorPath {
             direction: Direction::Input,
             ..e
@@ -1389,16 +1846,19 @@ mod tests {
                 SampleFormat::F32,
             );
             let runner = Runner::new(Box::new(Silent), &g, Some(sink));
+            let (owner, asked) = mpsc::channel();
             ErrorPath {
                 counters: runner.counters(),
                 control: runner.control(),
                 discontinuity: Arc::new(AtomicBool::new(false)),
-                device: id,
                 direction: Direction::Input,
+                owner,
+                build: 0,
             }
             .on(kind);
+            // Reported to the owner thread as a lost device, whatever the device list says.
             assert_eq!(
-                runner.stopped().load(Ordering::Acquire),
+                matches!(asked.try_recv(), Ok(Ask::Broke { lost: true, .. })),
                 cfg!(windows),
                 "{kind:?}"
             );
@@ -1430,6 +1890,139 @@ mod tests {
         }
     }
 
+    /// Opt-in, real device: what the stream's owner thread does when cpal reports the stream ended while its device
+    /// is still there (a rate or format change in the system's settings). The real default output is stopped, looked
+    /// up and negotiated again, opened and started, behind the same `Stream` and `Process`. Nothing is changed in the
+    /// system: the report is posted by the test. Prints how long the stream was without calls and how many
+    /// allocations the whole process made meanwhile (none of them in a call: the guarded allocator would abort).
+    #[test]
+    #[ignore = "opens the real default output (silence)"]
+    #[allow(clippy::print_stdout)] // the numbers are the point of an opt-in run
+    fn the_real_output_is_opened_again() {
+        use std::sync::atomic::AtomicU64;
+        struct Count {
+            calls: Arc<AtomicU64>,
+            first_flags: Arc<AtomicU64>,
+            armed: bool,
+        }
+        impl Process for Count {
+            fn prepare(&mut self, _: &Granted) {
+                self.armed = true;
+            }
+            fn process(&mut self, io: &mut Io<'_>) {
+                if std::mem::take(&mut self.armed) {
+                    self.first_flags
+                        .store(u64::from(io.time.flags), Ordering::SeqCst);
+                }
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                io.output.fill(0.0);
+            }
+        }
+        let wait = |what: &str, f: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(15);
+            while !f() {
+                assert!(Instant::now() < end, "timed out waiting for {what}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let host = CpalHost::new();
+        let (sink, events) = EventSink::channel(16);
+        *host.events.lock().unwrap() = Some(sink);
+        let (calls, first_flags) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let mut req = OpenRequest::new(Direction::Output);
+        req.on_change = OnChange::Recreate {
+            after_lost_default: aethergate::AfterLoss::Continue,
+        };
+        let stream = host
+            .open(
+                &req,
+                Box::new(Count {
+                    calls: calls.clone(),
+                    first_flags: first_flags.clone(),
+                    armed: false,
+                }),
+            )
+            .unwrap();
+        let before = stream.grant();
+        wait("the first calls", &|| calls.load(Ordering::SeqCst) >= 50);
+        let owner = LAST_OWNER.lock().unwrap().clone().unwrap();
+        let (at, allocations, t) = (
+            calls.load(Ordering::SeqCst),
+            runecraft_rt::alloc_guard::allocation_count(),
+            Instant::now(),
+        );
+        owner
+            .send(Ask::Broke {
+                lost: false,
+                build: 0,
+            })
+            .unwrap();
+        wait("a call on the new grant", &|| {
+            stream.grant().generation == 1 && calls.load(Ordering::SeqCst) > at + 1
+        });
+        let (gap, allocated) = (
+            t.elapsed(),
+            runecraft_rt::alloc_guard::allocation_count() - allocations,
+        );
+        let cause = loop {
+            match events.recv_timeout(Duration::from_secs(5)) {
+                Ok(Event::Regranted { cause, granted, .. }) => {
+                    assert_eq!(granted.generation, 1);
+                    break *cause;
+                }
+                Ok(_) => {}
+                Err(e) => panic!("no Regranted: {e}"),
+            }
+        };
+        assert_eq!(cause, Event::ResetRequest(before.device.clone()));
+        wait("fifty more calls", &|| {
+            calls.load(Ordering::SeqCst) >= at + 50
+        });
+        let after = stream.grant();
+        assert_eq!(
+            (after.device.clone(), after.rate, after.channels),
+            (before.device.clone(), before.rate, before.channels),
+            "nothing changed in the system: the same grant again"
+        );
+        assert_eq!(
+            first_flags.load(Ordering::SeqCst),
+            u64::from(aethergate::CLOCK_RESET | DISCONTINUITY),
+            "the first call on the new grant says the clock started again"
+        );
+        wait("the role", &|| stream.grant().role != RoleReport::Pending);
+        assert!(!stream.is_stopped() && !stream.is_held());
+        println!(
+            "opened again on {} at {} Hz, period {}: {:.1} ms from the report to the second call on the new grant, \
+             {allocated} allocations in the process meanwhile, role {:?}",
+            after.device.0,
+            after.rate,
+            after.period_frames,
+            gap.as_secs_f64() * 1e3,
+            stream.grant().role
+        );
+        stream.close();
+    }
+
+    /// Opt-in: what one output call costs here (a 256-frame stereo call through the runner, the chunking and the
+    /// conversion), for comparing two builds.
+    #[test]
+    #[ignore = "a measurement"]
+    #[allow(clippy::print_stdout)] // the numbers are the point of an opt-in run
+    fn callback_cost() {
+        let mut cb = ramp_callback(256);
+        let mut data = vec![0.0f32; 512];
+        cb.output::<f32>(&mut data);
+        let mut best = f64::MAX;
+        for _ in 0..20 {
+            let t = Instant::now();
+            for _ in 0..100_000 {
+                cb.output::<f32>(std::hint::black_box(&mut data));
+            }
+            best = best.min(t.elapsed().as_secs_f64() * 1e9 / 100_000.0);
+        }
+        println!("output call, 256 frames stereo f32: {best:.1} ns (best of 20 rounds of 100,000)");
+    }
+
     fn ramp_callback(period: u32) -> Callback {
         let g = Granted::new(
             DeviceId("test".into()),
@@ -1441,7 +2034,13 @@ mod tests {
         );
         let (role_tx, _) = mpsc::sync_channel(1);
         Callback {
-            runner: Runner::new(Box::new(Ramp { n: 0 }), &g, None),
+            // As a stream has it: the runner waits in the slot, and the first call takes it and primes its thread.
+            runner: None,
+            slot: Arc::new(Mutex::new(Some(Runner::new(
+                Box::new(Ramp { n: 0 }),
+                &g,
+                None,
+            )))),
             channels: 2,
             rate: 48_000,
             period,
@@ -1689,7 +2288,9 @@ mod tests {
             2,
             SampleFormat::F32,
         );
-        cb.runner = Runner::new(Box::new(takes.clone()), &g, None);
+        // The first call takes the runner from the slot, as in a real stream.
+        let runner = Runner::new(Box::new(takes.clone()), &g, None);
+        *cb.slot.lock().unwrap() = Some(runner);
         for (start_ms, frames, before) in calls {
             match before {
                 Between::Nothing => {}

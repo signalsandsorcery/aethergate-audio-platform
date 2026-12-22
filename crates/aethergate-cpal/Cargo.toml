@@ -40,6 +40,8 @@ runecraft-rt = { workspace = true, features = ["lab-death"] }
 # Windows: the loopback proof's direct cpal stream (WASAPI loopback) and the endpoint's mute and sessions (COM), at
 # cpal's own windows version.
 [target.'cfg(windows)'.dev-dependencies]
+# For examples/device_watch.rs: the `implement` macro of `windows` names this crate (cpal's own version).
+windows-core = "=0.62.2"
 windows = { version = "=0.62.2", features = ["Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_UI_Shell_PropertiesSystem", "Win32_System_Variant", "Win32_Foundation"] }
 
 [[test]]
@@ -62,7 +64,14 @@ required-features = ["jack"]
 #   fail.
 # - mutant_cpal_stall_unchecked: a device that stops calling is never found; the dead-device unit test must fail.
 # - mutant_cpal_close_waits: a close waits for a stuck device for ever; the stuck-close unit test must fail.
+# - mutant_cpal_broke_always_lost: a cpal stream that ended is reported as a lost device without asking the system
+#   whether the device is still there; tests/recreate.rs's rate-change test must fail.
+# - mutant_cpal_stale_error_kept: an error from a cpal stream already replaced is acted on; tests/recreate.rs's
+#   two-errors test must fail.
+# - mutant_cpal_reopen_unpauses: a paused stream is started on its new device; tests/recreate.rs's paused test must fail.
+# - mutant_cpal_default_by_handle: Windows opens the system default through cpal's default-device handle, which ends
+#   the stream when the default moves; tests/recreate.rs's left-alone test must fail.
 # - mutant_cpal_jack_promoted: a JACK server's process thread is promoted like a cpal-owned one; tests/linux_jack.rs's
 #   role check must fail.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(mutant_cpal_device_time_ignored)", "cfg(mutant_cpal_pause_is_loss)", "cfg(mutant_cpal_require_rate_ignored)", "cfg(mutant_cpal_xrun_uncounted)", "cfg(mutant_cpal_chunk_offset_lost)", "cfg(mutant_cpal_clockless_unchecked)", "cfg(mutant_cpal_clockless_not_demoted)", "cfg(mutant_cpal_jack_promoted)", "cfg(mutant_cpal_stall_unchecked)", "cfg(mutant_cpal_close_waits)", "cfg(mutant_cpal_wasapi_error_ignored)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(mutant_cpal_default_by_handle)", "cfg(mutant_cpal_broke_always_lost)", "cfg(mutant_cpal_stale_error_kept)", "cfg(mutant_cpal_reopen_unpauses)", "cfg(mutant_cpal_device_time_ignored)", "cfg(mutant_cpal_pause_is_loss)", "cfg(mutant_cpal_require_rate_ignored)", "cfg(mutant_cpal_xrun_uncounted)", "cfg(mutant_cpal_chunk_offset_lost)", "cfg(mutant_cpal_clockless_unchecked)", "cfg(mutant_cpal_clockless_not_demoted)", "cfg(mutant_cpal_jack_promoted)", "cfg(mutant_cpal_stall_unchecked)", "cfg(mutant_cpal_close_waits)", "cfg(mutant_cpal_wasapi_error_ignored)"] }
