@@ -553,3 +553,32 @@ fn a_default_notice_ahead_of_its_loss_is_the_loss() {
     assert!(s.is_stopped());
     assert_eq!(s.ended_by(), Some(Event::Lost(out())));
 }
+
+#[test]
+fn moved_then_lost_and_lost_then_moved_give_the_same_events() {
+    // One unplugged default device, its two notices in both orders.
+    let run = |default_notice_first: bool| {
+        let host = FakeHost::new(Script::default().with_second_output());
+        let (_w, rx) = watched(&host);
+        let (p, log) = rec(None);
+        let (s, mut d) = host.open_manual(&req(OnChange::recreate()), p).unwrap();
+        d.tick(256, &[]);
+        if default_notice_first {
+            d.lose_default_notice_first();
+        } else {
+            d.lose();
+            d.default_notice(Direction::Output);
+        }
+        d.tick(256, &[]);
+        let seen = log.lock().unwrap().clone();
+        (rx.try_iter().collect::<Vec<_>>(), s.is_held(), s.grant(), seen)
+    };
+    let (moved_first, lost_first) = (run(true), run(false));
+    assert_eq!(moved_first, lost_first);
+    assert_eq!(
+        moved_first.0.len(),
+        1,
+        "one Regranted, whichever notice came first"
+    );
+    assert!(moved_first.1, "held in both orders");
+}

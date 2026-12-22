@@ -434,7 +434,8 @@ pub trait Reopen {
     /// Where the device this stream has open (the one [`Reopen::open`] opened last, started or not) stands now.
     /// Asked when the system default moved; the answer decides whether the stream moves, and how. Read it from the
     /// OS at the call, never from a notice received earlier: the notices of one unplugged device arrive in no fixed
-    /// order.
+    /// order. A backend that cannot tell answers [`Standing::Gone`], the safe reading: the stream is then treated as
+    /// after a loss, so nothing starts on a speaker by mistake.
     fn standing(&mut self) -> Standing;
 }
 
@@ -445,7 +446,7 @@ pub enum Standing {
     Default,
     /// It is still there and is no longer the default.
     Other,
-    /// It went away.
+    /// It went away. Also the answer of a backend that cannot tell.
     Gone,
 }
 
