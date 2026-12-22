@@ -35,6 +35,7 @@ dependencies = [
  "jack",
  "runecraft-rt",
  "windows",
+ "windows-core",
 ]
 
 [[package]]

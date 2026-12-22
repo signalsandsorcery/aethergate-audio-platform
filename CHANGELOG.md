@@ -19,6 +19,21 @@
   default, is still there, or went away). Several notices of one move make one recreate. A notice that arrives before
   the loss of the device that caused it is read as that loss, so `AfterLoss::Hold` holds whichever notice the OS posts
   first.
+- `aethergate-cpal` recreates: an `OnChange::Recreate` stream whose device is still listed after cpal ended its
+  stream (a rate or format change) is opened again on it, and one on the system default follows the default when it
+  moves or its device is lost, by `runner::recreate_or_break`. The device is stopped, looked up, negotiated and opened
+  again on the stream's control thread; the audio callback takes the stream's runner on its first call and does
+  nothing new after. A stream cpal ended while its device is still listed now ends an `OnChange::Stop` stream with
+  `Event::ResetRequest` (it was `Event::Lost`). A custom cpal host whose streams are to be recreated is given through
+  `CpalHost::from_factory`.
+- `aethergate-cpal` on Windows opens the system default by its id. Before: every default stream ended with `Lost` on
+  a default move, whatever `on_change` said (cpal ends a stream opened through its default-device handle when the
+  default moves). Now an `OnChange::Stop` stream stays on its device, as on the other backends, and an
+  `OnChange::Recreate` stream follows the default, which it looks at every 500 ms.
+- `RoleReport::Pending` and `Change::Role`: a grant reported before its thread's first call says `Pending`, never a
+  guess (every `Event::Regranted` of the cpal backend, and an open whose first call is late). When the first call has
+  settled the thread's class, `Stream::grant` reads it and one `Event::Changed` with `Change::Role` announces it
+  (`runner::RunnerControl::settle_role`).
 - `DeviceInfo::default_for`: the directions a device is the host's default for (CoreAudio and the fake host), so a
   duplex device that is the default output beside another default input is told apart without opening anything.
 - `DeviceSettings::shared_cycle` and `DeviceSettings::server_mediated`, read without opening (CoreAudio and WASAPI), so

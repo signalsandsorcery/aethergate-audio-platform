@@ -36,9 +36,11 @@ runecraft-rt = { workspace = true, features = ["lab-death"] }
 #   mutant_default_move_breaks: a moved default holds the stream, moves a stream of the other direction, moves a
 #   stream on a chosen device, ends a stream that does not follow it; the runner's default-move test fails.
 # - mutant_default_move_twice: every notice of one move recreates; tests/recreate.rs's two-notice test fails.
+# - mutant_role_announced_twice: every report of a thread's class is announced; the runner's announced-once unit test
+#   fails.
 # - mutant_default_move_before_loss_plays: a default notice that arrives before its device's loss plays on the new
 #   default; tests/recreate.rs's notice-before-loss test fails.
 # - mutant_default_move_replaces_kept: a default notice replaces a change kept during a recreate;
 #   tests/recreate.rs's kept-rate test fails.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(mutant_regrant_no_clock_reset)", "cfg(mutant_recreate_under_stop)", "cfg(mutant_hold_ignored)", "cfg(mutant_default_move_holds)", "cfg(mutant_default_move_any_direction)", "cfg(mutant_default_move_by_id)", "cfg(mutant_default_move_breaks)", "cfg(mutant_default_move_twice)", "cfg(mutant_default_move_before_loss_plays)", "cfg(mutant_default_move_replaces_kept)", "cfg(mutant_runner_no_poison)", "cfg(mutant_runner_no_split)", "cfg(mutant_runner_break_not_stopped)", "cfg(mutant_runner_end_unrecorded)", "cfg(mutant_runner_interrupt_still_calls)", "cfg(mutant_prefer_below_floor_refused)", "cfg(mutant_hook_stays_realtime)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(mutant_role_announced_twice)", "cfg(mutant_regrant_no_clock_reset)", "cfg(mutant_recreate_under_stop)", "cfg(mutant_hold_ignored)", "cfg(mutant_default_move_holds)", "cfg(mutant_default_move_any_direction)", "cfg(mutant_default_move_by_id)", "cfg(mutant_default_move_breaks)", "cfg(mutant_default_move_twice)", "cfg(mutant_default_move_before_loss_plays)", "cfg(mutant_default_move_replaces_kept)", "cfg(mutant_runner_no_poison)", "cfg(mutant_runner_no_split)", "cfg(mutant_runner_break_not_stopped)", "cfg(mutant_runner_end_unrecorded)", "cfg(mutant_runner_interrupt_still_calls)", "cfg(mutant_prefer_below_floor_refused)", "cfg(mutant_hook_stays_realtime)"] }

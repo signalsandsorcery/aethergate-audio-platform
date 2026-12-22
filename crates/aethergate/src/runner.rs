@@ -361,6 +361,26 @@ impl RunnerControl {
         }
     }
 
+    /// The class the stream's thread got, known only after a grant that said [`crate::RoleReport::Pending`] (the
+    /// thread's first call comes after the grant): written into the stream's current grant and announced once, as
+    /// [`Event::Changed`] with [`Change::Role`]. Nothing when the current grant does not say pending, so a late
+    /// report for an earlier grant changes nothing. For a backend's control thread, never its callback.
+    pub fn settle_role(&self, role: crate::RoleReport) {
+        let id = {
+            let mut g = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+            // `--cfg mutant_role_announced_twice` announces every report: the announced-once test fails.
+            if g.role != crate::RoleReport::Pending && !cfg!(mutant_role_announced_twice) {
+                return;
+            }
+            g.role = role.clone();
+            g.device.clone()
+        };
+        self.notify(Event::Changed {
+            id,
+            what: Change::Role(role),
+        });
+    }
+
     /// The device the stream runs on now.
     fn device(&self) -> crate::DeviceId {
         self.current
@@ -874,5 +894,35 @@ mod tests {
         assert_eq!(plan(&by_id, &moved), Plan::Leave, "a chosen device stays");
         let stop = OpenRequest::new(Direction::Output);
         assert_eq!(plan(&stop, &moved), Plan::Leave, "a move ends no stream");
+    }
+
+    /// A grant that said its thread's class was pending is corrected and announced once. A second report, or a report
+    /// for a grant that never said pending, changes nothing. (`--cfg mutant_role_announced_twice` fails it.)
+    #[test]
+    fn a_pending_role_is_settled_and_announced_once() {
+        let (sink, rx) = EventSink::channel(8);
+        let mut g = granted(256);
+        g.role = RoleReport::Pending;
+        let runner = Runner::new(rec(None).0, &g, Some(sink));
+        let control = runner.control();
+        let role = RoleReport::Realtime { by: "test".into() };
+        control.settle_role(role.clone());
+        assert_eq!(runner.current().lock().unwrap().role, role);
+        assert_eq!(
+            rx.try_recv(),
+            Ok(Event::Changed {
+                id: DeviceId("t".into()),
+                what: Change::Role(role.clone()),
+            })
+        );
+        control.settle_role(RoleReport::Degraded {
+            reason: "late".into(),
+        });
+        assert_eq!(
+            runner.current().lock().unwrap().role,
+            role,
+            "the first report stands"
+        );
+        assert!(rx.try_recv().is_err(), "announced once");
     }
 }

@@ -289,6 +289,9 @@ pub enum RoleReport {
         /// Why.
         reason: String,
     },
+    /// Not known yet: the stream's thread has not made its first call, where its class is settled. Never a guess at
+    /// what the class will be. An [`Event::Changed`] with [`Change::Role`] follows, once, when it is known.
+    Pending,
 }
 
 /// An opaque token other realtime threads can use to join the device's realtime group (an IO workgroup), where the
@@ -546,6 +549,9 @@ pub enum Change {
     Channels(u16),
     /// The clock source or its lock.
     Clock,
+    /// The class of the stream's thread, settled after a grant that said [`RoleReport::Pending`]. It reports;
+    /// nothing broke, and [`crate::Stream::grant`] says the same from now on.
+    Role(RoleReport),
     /// Something else, named.
     Other(String),
 }
