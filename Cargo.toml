@@ -8,6 +8,9 @@ edition = "2024"
 rust-version = "1.99.1"
 license = "MIT"
 repository = "https://github.com/signalsandsorcery/aethergate-audio-platform"
+homepage = "https://signalsandsorcery.com/components/aethergate-audio-platform/"
+keywords = ["audio", "audio-device", "realtime", "coreaudio", "wasapi"]
+categories = ["multimedia::audio"]
 publish = true
 
 [workspace.dependencies]

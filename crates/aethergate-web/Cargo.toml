@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 publish.workspace = true
 description = "AudioWorklet callback adapter for aethergate: drives any aethergate::Process from a browser AudioWorklet quantum with zero allocations."
 
