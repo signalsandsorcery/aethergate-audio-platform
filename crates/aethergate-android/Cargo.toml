@@ -13,3 +13,9 @@ description = "Android AAudio backend for aethergate with low-latency and screen
 
 [dependencies]
 aethergate.workspace = true
+
+[features]
+native-aaudio = ["dep:ndk-sys"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+ndk-sys = { version = "=0.6.0", features = ["audio"], optional = true }
