@@ -546,10 +546,10 @@ fn an_invalidated_endpoint_stops_the_stream_with_lost() {
     let s = host.open(&input(), p).unwrap();
     until("the stop", || s.is_stopped());
     assert!(seen.calls.load(Ordering::SeqCst) >= 3);
-    assert!(
-        seen.dropped.load(Ordering::SeqCst),
-        "the thread ended and dropped the process"
-    );
+    // The capture thread marks the stream stopped first and drops the process as it ends, a moment later.
+    until("the thread to end and drop the process", || {
+        seen.dropped.load(Ordering::SeqCst)
+    });
     let lost = events.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(lost, Event::Lost(DeviceId(MIC.into())));
     s.close();
