@@ -571,7 +571,12 @@ fn moved_then_lost_and_lost_then_moved_give_the_same_events() {
         }
         d.tick(256, &[]);
         let seen = log.lock().unwrap().clone();
-        (rx.try_iter().collect::<Vec<_>>(), s.is_held(), s.grant(), seen)
+        (
+            rx.try_iter().collect::<Vec<_>>(),
+            s.is_held(),
+            s.grant(),
+            seen,
+        )
     };
     let (moved_first, lost_first) = (run(true), run(false));
     assert_eq!(moved_first, lost_first);
