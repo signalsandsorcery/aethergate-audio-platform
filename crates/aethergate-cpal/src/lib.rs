@@ -25,9 +25,10 @@
 //!   a new cpal stream is built, and the stream's runner, with the app's `Process`, moves to it. The callback's part
 //!   is to take the runner from a slot on its first call and give it back when its cpal stream is dropped; no later
 //!   call does anything new. A stream that follows the system default looks at it every 500 ms.
-//! - **Windows: the system default is opened by its id.** cpal ends a stream opened through its default-device handle
-//!   when the default moves; opened by id, a stream that does not follow the default stays on its device, as
-//!   [`aethergate::OnChange::Stop`] promises, and one that does is moved by this backend.
+//! - **The system default is opened through cpal's default-device handle.** On Windows that keeps a default stream
+//!   playing through a change of its device's format, which ends a stream opened by id. When the default moves, cpal
+//!   ends a stream on the handle; a stream that follows the default is opened on the new one (the move is its cause),
+//!   and one that does not ends with [`aethergate::Event::ResetRequest`], its device still being there.
 //! - **A stream** lives on its own owner thread (a cpal stream is not `Send` everywhere); closing it drops the cpal
 //!   stream there, which returns only after the callback in flight, so nothing is called after `close`.
 //! - **A device that dies without a word** (a sound server that was killed) stops calling. The owner thread notices
@@ -165,10 +166,12 @@ impl CpalHost {
 
 /// The device an open means, on `host`.
 ///
-/// Windows: the system default is opened through its id, as a device chosen by id is. cpal ends a stream opened
-/// through its own default-device handle as soon as the system default moves; opened by id, the stream stays where it
-/// is and [`aethergate::OnChange`] decides whether it follows. `--cfg mutant_cpal_default_by_handle` opens through the
-/// handle: the default-move tests fail.
+/// The system default is opened through cpal's default-device handle. On Windows that is the stream routing every
+/// player relies on: the system keeps a stream on the default role playing through a change of the device's format,
+/// which ends a stream opened on the device by id. What the handle costs is that the stream ends when the default
+/// moves; the stream's owner reads that end as the move, which a `Recreate` stream follows and which ends a `Stop`
+/// stream with `ResetRequest`. `--cfg mutant_cpal_default_by_id` opens the default through its id: the format-change
+/// test fails.
 fn find(
     host: &cpal::Host,
     choice: &DeviceChoice,
@@ -197,8 +200,7 @@ fn find(
                 _ => host.default_input_device(),
             }
             .ok_or(OpenError::NoDevice)?;
-            if cfg!(windows)
-                && !cfg!(mutant_cpal_default_by_handle)
+            if cfg!(mutant_cpal_default_by_id)
                 && let Some(id) = id_of(&handle)
                 && let Ok(Some(listed)) = by_id(&id)
             {
@@ -1446,11 +1448,20 @@ impl Host for CpalHost {
                                 }
                                 let id = d.on.clone();
                                 // `--cfg mutant_cpal_broke_always_lost` never asks: a rate change reads as a loss.
+                                let standing = d.standing();
                                 if lost
                                     || cfg!(mutant_cpal_broke_always_lost)
-                                    || d.standing() == Standing::Gone
+                                    || standing == Standing::Gone
                                 {
                                     Event::Lost(id)
+                                } else if follows
+                                    && standing == Standing::Other
+                                    && !cfg!(mutant_cpal_moved_default_is_reset)
+                                {
+                                    // A stream on the default handle ends when the default moves away from a device
+                                    // that is still there: the move, which a following stream follows.
+                                    // (`--cfg mutant_cpal_moved_default_is_reset`: the default-move test fails.)
+                                    Event::DefaultChanged { direction }
                                 } else {
                                     Event::ResetRequest(id)
                                 }

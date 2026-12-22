@@ -29,10 +29,11 @@
   nothing new after. A stream cpal ended while its device is still listed now ends an `OnChange::Stop` stream with
   `Event::ResetRequest` (it was `Event::Lost`). A custom cpal host whose streams are to be recreated is given through
   `CpalHost::from_factory`.
-- `aethergate-cpal` on Windows opens the system default by its id. Before: every default stream ended with `Lost` on
-  a default move, whatever `on_change` said (cpal ends a stream opened through its default-device handle when the
-  default moves). Now an `OnChange::Stop` stream stays on its device, as on the other backends, and an
-  `OnChange::Recreate` stream follows the default, which it looks at every 500 ms.
+- `aethergate-cpal`: an `OnChange::Recreate` stream on the system default follows the default when it moves, which
+  it also looks at every 500 ms. The default is still opened through cpal's default-device handle, which on Windows
+  keeps the stream playing through a change of the device's format (a stream opened by id ends there). A default move
+  ends a stream on the handle: an `OnChange::Stop` stream now ends with `Event::ResetRequest` (it was `Event::Lost`;
+  its device is still there).
 - `aethergate-wasapi` recreates: an `OnChange::Recreate` input whose client was invalidated while its endpoint is
   still listed (a format change) is opened again on it, and one on the system default follows the default when it
   moves or its endpoint is lost. The capture thread does it itself, outside the capture loop, which gains two flag
