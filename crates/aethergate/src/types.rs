@@ -166,6 +166,52 @@ pub enum ThreadClass {
     Normal,
 }
 
+/// What a stream does when its grant breaks while the device can still be reached ([`OpenRequest::on_change`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OnChange {
+    /// The stream stops: every later call is silence, [`crate::Stream::ended_by`] says why, and the app reopens with
+    /// a new [`crate::Process`]. The default.
+    #[default]
+    Stop,
+    /// The stream is opened again behind the same [`crate::Stream`] and the same [`crate::Process`]: `prepare` runs
+    /// again with the new grant and [`Event::Regranted`] is posted. It covers a new rate, period or channel count, a
+    /// driver's reset request, and, for [`DeviceChoice::Default`], a lost device (recreated on the new default, then
+    /// as `after_lost_default` says). A lost device chosen by id, a new grant the request refuses (a `Require` the new
+    /// device cannot meet, a rate `Configure::ReadOnly` cannot set) or a `prepare` that panics ends the stream as
+    /// [`OnChange::Stop`] does, with the original event: never a silent downgrade.
+    ///
+    /// A stream opened on [`DeviceChoice::Default`] also follows the system default when it moves while the old
+    /// device is still there (headphones plugged in, a choice in the system's sound settings): it is opened on the
+    /// new default and plays on, never held. A stream on a device chosen by id stays on it, and so does every
+    /// [`OnChange::Stop`] stream.
+    Recreate {
+        /// What follows a lost default device.
+        after_lost_default: AfterLoss,
+    },
+}
+
+impl OnChange {
+    /// [`OnChange::Recreate`] that holds after a lost default device ([`AfterLoss::Hold`]).
+    pub fn recreate() -> OnChange {
+        OnChange::Recreate {
+            after_lost_default: AfterLoss::Hold,
+        }
+    }
+}
+
+/// What a recreated stream does after its default device was lost ([`OnChange::Recreate`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AfterLoss {
+    /// The stream is granted and prepared on the new default but makes no sound: no `process` call until the app
+    /// calls [`crate::Stream::release_hold`]. Taking headphones off must not start the speaker. The default.
+    #[default]
+    Hold,
+    /// The stream plays on the new default at once (a desktop player).
+    Continue,
+}
+
 /// What an open asks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -186,6 +232,8 @@ pub struct OpenRequest {
     pub configure: Configure,
     /// The thread class to promote to.
     pub role: ThreadClass,
+    /// What happens when the grant breaks while the device can still be reached.
+    pub on_change: OnChange,
 }
 
 impl OpenRequest {
@@ -200,6 +248,7 @@ impl OpenRequest {
             mode: Mode::Shared,
             configure: Configure::ReadOnly,
             role: ThreadClass::Realtime,
+            on_change: OnChange::Stop,
         }
     }
 }
@@ -347,6 +396,8 @@ pub struct Granted {
     /// device's one IO thread, one after the other, so they share one rate, one period and one time budget; `None`
     /// when not known (separate streams, each with its own cycle).
     pub shared_cycle: Option<bool>,
+    /// 0 at open, one more at each regrant of a stream opened with [`OnChange::Recreate`].
+    pub generation: u32,
 }
 
 impl Granted {
@@ -380,6 +431,7 @@ impl Granted {
             clock_domain: None,
             capture_time: false,
             shared_cycle: None,
+            generation: 0,
         }
     }
 }
@@ -544,4 +596,15 @@ pub enum Event {
     },
     /// An interrupted stream runs again, on the same grant.
     Resumed(DeviceId),
+    /// A stream opened with [`OnChange::Recreate`] was opened again behind the same [`crate::Stream`]: `prepare` has
+    /// returned with `granted`. Posted, not awaited: a call on the new grant may come before the app reads this.
+    Regranted {
+        /// The device the stream now runs on.
+        id: DeviceId,
+        /// The new grant (its `generation` is one more than the last).
+        granted: Box<Granted>,
+        /// The event that broke the old grant (a [`Event::Changed`], [`Event::Lost`] or [`Event::ResetRequest`]), or
+        /// the [`Event::DefaultChanged`] the stream followed.
+        cause: Box<Event>,
+    },
 }

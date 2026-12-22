@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- `OpenRequest::on_change`: `OnChange::Stop` (the default, unchanged) or `OnChange::Recreate`, where a broken grant on
+  a device that can still be reached (a new rate, period or channel count, a reset request, a lost default device)
+  opens the stream again behind the same `Stream` and `Process`: `prepare` runs again with the new grant,
+  `Event::Regranted` carries it and its cause, `Stream::grant` reads it, and `Granted::generation` counts it. The first
+  call after carries `CLOCK_RESET | DISCONTINUITY`. A lost default device holds the stream (`AfterLoss::Hold`, no
+  `process` call until `Stream::release_hold`) or plays on (`AfterLoss::Continue`). A refused open, a lost device chosen
+  by id or a `prepare` that panics ends the stream with the original event. A change during a recreate opens once more
+  for the latest state, at most `runner::MAX_RECREATE_OPENS` opens. The sequence is `runner::recreate_or_break`, the same
+  for every backend, over its `runner::Reopen` steps; counters `regrants` and `recreates_coalesced`. The fake host
+  recreates; the OS backends are wired one by one.
+- A `Recreate` stream opened on `DeviceChoice::Default` follows the system default when it moves while the old device
+  is still there: it is opened on the new default and plays on, never held. A stream on a device chosen by id, a
+  stream of the other direction and every `Stop` stream are not touched. A backend reports `Event::DefaultChanged` to
+  `runner::recreate_or_break` and answers `runner::Reopen::standing` (`runner::Standing`: the stream's device is the
+  default, is still there, or went away). Several notices of one move make one recreate. A notice that arrives before
+  the loss of the device that caused it is read as that loss, so `AfterLoss::Hold` holds whichever notice the OS posts
+  first.
 - `DeviceInfo::default_for`: the directions a device is the host's default for (CoreAudio and the fake host), so a
   duplex device that is the default output beside another default input is told apart without opening anything.
 - `DeviceSettings::shared_cycle` and `DeviceSettings::server_mediated`, read without opening (CoreAudio and WASAPI), so
