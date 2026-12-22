@@ -298,7 +298,9 @@ pub fn plays_and_closes<H: Host>(host: &H, e: &Expect) {
 /// allocation guard is installed (it frees the panic's payload at the catch, outside the realtime scope).
 ///
 /// Interruptions are not checked here: no backend can be made to interrupt on demand, so their forwarding
-/// ([`crate::runner::RunnerControl::interrupt`]) is checked through the fake device only.
+/// ([`crate::runner::RunnerControl::interrupt`]) is checked through the fake device only. So is a recreate
+/// ([`crate::OnChange::Recreate`], `tests/recreate.rs`): its order is the runner's
+/// ([`crate::runner::recreate_or_break`]), and a backend's part ([`crate::runner::Reopen`]) is checked on its device.
 pub fn a_panic_poisons<H: Host>(host: &H, e: &Expect) {
     let name = host.name();
     let mut r = e.request();

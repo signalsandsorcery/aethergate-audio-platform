@@ -29,5 +29,8 @@ runecraft-rt = { workspace = true, features = ["lab-death"] }
 #   must fail.
 # - mutant_prefer_below_floor_refused: a Prefer below the floor is refused instead of falling back; the contract's
 #   negotiation check must fail.
+# - mutant_regrant_no_clock_reset: the first call after a regrant carries no CLOCK_RESET; tests/recreate.rs fails.
+# - mutant_recreate_under_stop: a Stop stream is recreated; tests/recreate.rs's Stop test fails.
+# - mutant_hold_ignored: a lost default device plays on the new default at once; tests/recreate.rs's hold test fails.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(mutant_runner_no_poison)", "cfg(mutant_runner_no_split)", "cfg(mutant_runner_break_not_stopped)", "cfg(mutant_runner_end_unrecorded)", "cfg(mutant_runner_interrupt_still_calls)", "cfg(mutant_prefer_below_floor_refused)", "cfg(mutant_hook_stays_realtime)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(mutant_regrant_no_clock_reset)", "cfg(mutant_recreate_under_stop)", "cfg(mutant_hold_ignored)", "cfg(mutant_runner_no_poison)", "cfg(mutant_runner_no_split)", "cfg(mutant_runner_break_not_stopped)", "cfg(mutant_runner_end_unrecorded)", "cfg(mutant_runner_interrupt_still_calls)", "cfg(mutant_prefer_below_floor_refused)", "cfg(mutant_hook_stays_realtime)"] }

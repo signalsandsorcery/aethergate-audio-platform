@@ -11,7 +11,10 @@ use crate::{
 /// The app's audio callback. `prepare` runs on the opening thread and may allocate; `process` runs on the stream's
 /// realtime thread and must not allocate, lock or make a syscall, and must return within the period.
 pub trait Process: Send + 'static {
-    /// Before the first call, with what was granted.
+    /// Before the first call, with what was granted. On a stream opened with [`crate::OnChange::Recreate`], again
+    /// after each regrant, on the thread that recreates the stream, with the new grant (its rate, period and channels
+    /// may all differ). Never while `process` runs: no call is in flight from the old grant, and none starts on the
+    /// new one before this returns.
     fn prepare(&mut self, granted: &Granted);
     /// One callback.
     fn process(&mut self, io: &mut Io<'_>);
@@ -188,6 +191,11 @@ pub struct Counters {
     pub splits: AtomicU64,
     /// Times the realtime thread was found no longer realtime (a demotion).
     pub role_lost: AtomicU64,
+    /// Times a stream opened with [`crate::OnChange::Recreate`] was granted again and prepared.
+    pub regrants: AtomicU64,
+    /// Opens discarded during a recreate because a newer change arrived first (each led to one more open, within the
+    /// bound).
+    pub recreates_coalesced: AtomicU64,
 }
 
 /// A plain copy of a stream's [`Counters`], read at one moment ([`Counters::read`]).
@@ -216,6 +224,10 @@ pub struct CounterValues {
     pub splits: u64,
     /// See [`Counters::role_lost`].
     pub role_lost: u64,
+    /// See [`Counters::regrants`].
+    pub regrants: u64,
+    /// See [`Counters::recreates_coalesced`].
+    pub recreates_coalesced: u64,
 }
 
 impl Counters {
@@ -233,6 +245,8 @@ impl Counters {
             primes: self.primes.load(Ordering::Relaxed),
             splits: self.splits.load(Ordering::Relaxed),
             role_lost: self.role_lost.load(Ordering::Relaxed),
+            regrants: self.regrants.load(Ordering::Relaxed),
+            recreates_coalesced: self.recreates_coalesced.load(Ordering::Relaxed),
         }
     }
 }
@@ -256,6 +270,8 @@ pub struct Stream {
     poisoned: Arc<AtomicBool>,
     interrupted: Option<Arc<AtomicBool>>,
     ended: Option<Arc<Mutex<Option<Event>>>>,
+    current: Option<Arc<Mutex<Granted>>>,
+    held: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
     pause: Option<Pause>,
     close: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -277,6 +293,8 @@ impl Stream {
             poisoned,
             interrupted: None,
             ended: None,
+            current: None,
+            held: None,
             pause: None,
             close: Some(Box::new(close)),
         }
@@ -330,9 +348,51 @@ impl Stream {
             .is_some_and(|f| f.load(Ordering::Acquire))
     }
 
-    /// What was granted.
+    /// What was granted at open. A stream opened with [`crate::OnChange::Recreate`] may run on a newer grant since:
+    /// [`Stream::grant`].
     pub fn granted(&self) -> &Granted {
         &self.granted
+    }
+
+    /// Report the stream's current grant through [`Stream::grant`] (the runner's
+    /// [`crate::runner::Runner::current`] slot), and its hold through [`Stream::is_held`] and
+    /// [`Stream::release_hold`] (the runner's [`crate::runner::Runner::held`] flags).
+    pub fn regranting(
+        mut self,
+        current: Arc<Mutex<Granted>>,
+        held: (Arc<AtomicBool>, Arc<AtomicBool>),
+    ) -> Stream {
+        self.current = Some(current);
+        self.held = Some(held);
+        self
+    }
+
+    /// The grant the stream runs on now: the opening grant, or the last regrant's ([`crate::Event::Regranted`]).
+    pub fn grant(&self) -> Granted {
+        match &self.current {
+            Some(c) => c.lock().unwrap_or_else(PoisonError::into_inner).clone(),
+            None => self.granted.clone(),
+        }
+    }
+
+    /// The stream was recreated on a new default device after its device was lost, under [`crate::AfterLoss::Hold`]:
+    /// it is granted and prepared but `process` is not called until [`Stream::release_hold`].
+    pub fn is_held(&self) -> bool {
+        self.held
+            .as_ref()
+            .is_some_and(|(h, _)| h.load(Ordering::Acquire))
+    }
+
+    /// End a hold ([`Stream::is_held`]): calls reach `process` again from the next wake. The gap is not counted
+    /// `late`. Nothing happens on a stream that is not held.
+    pub fn release_hold(&self) {
+        if let Some((held, rested)) = &self.held
+            && held.load(Ordering::Acquire)
+        {
+            // Rested first, so the first call after the hold is not counted late.
+            rested.store(true, Ordering::Release);
+            held.store(false, Ordering::Release);
+        }
     }
 
     /// The counters.

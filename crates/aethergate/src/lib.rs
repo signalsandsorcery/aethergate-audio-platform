@@ -13,6 +13,10 @@
 //!
 //! - [`Event::Interrupted`] / [`Event::Resumed`]: the OS pausing a stream without breaking its grant (a phone call,
 //!   another session, a suspend), modelled before the surface freezes.
+//! - [`OnChange::Recreate`]: opt in, and a broken grant on a device that can still be reached (a new rate, a lost
+//!   default device) opens the stream again behind the same [`Stream`] and [`Process`]
+//!   ([`runner::recreate_or_break`], [`Event::Regranted`], [`Stream::grant`]). [`OnChange::Stop`], the default,
+//!   ends the stream as before.
 //!
 //! No OS code and no unsafe code: the OS backends are their own crates (the default is one over cpal; a native
 //! CoreAudio one stays an option on macOS), each implementing [`Host`].
