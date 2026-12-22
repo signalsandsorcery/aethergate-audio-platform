@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Fixed: a panic in `process` was counted before the stream was marked poisoned, so a reader that saw
+  `Counters::panics` rise could still read `Stream::is_poisoned() == false` for a moment. The flag is now set and the
+  rest of the block zeroed before the panic is counted.
 - `OpenRequest::on_change`: `OnChange::Stop` (the default, unchanged) or `OnChange::Recreate`, where a broken grant on
   a device that can still be reached (a new rate, period or channel count, a reset request, a lost default device)
   opens the stream again behind the same `Stream` and `Process`: `prepare` runs again with the new grant,

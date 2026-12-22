@@ -241,7 +241,8 @@ impl Counters {
             behind_clock: self.behind_clock.load(Ordering::Relaxed),
             input_discontinuities: self.input_discontinuities.load(Ordering::Relaxed),
             input_silent_frames: self.input_silent_frames.load(Ordering::Relaxed),
-            panics: self.panics.load(Ordering::Relaxed),
+            // Acquire, with the runner's Release: a reader that sees the count sees the poisoned flag too.
+            panics: self.panics.load(Ordering::Acquire),
             primes: self.primes.load(Ordering::Relaxed),
             splits: self.splits.load(Ordering::Relaxed),
             role_lost: self.role_lost.load(Ordering::Relaxed),
