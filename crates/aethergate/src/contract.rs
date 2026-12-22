@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::{
-    Configure, DeviceChoice, Direction, FLOOR_PERIOD_NS, Granted, Host, HostError, Io, OpenError,
-    OpenRequest, Process, Stream, Want,
+    Configure, DISCONTINUITY, DeviceChoice, Direction, FLOOR_PERIOD_NS, Granted, Host, HostError,
+    Io, OpenError, OpenRequest, Process, Stream, Want,
 };
 
 /// What the checks may assume about the device a host opens.
@@ -59,9 +59,16 @@ impl Expect {
     }
 }
 
+/// [`Probe`]'s `after` while it waits for a call: the next call writes what its time says there.
+const ARMED: u64 = u64::MAX;
+/// In [`Probe`]'s `after`, above the call's flags: the call reported lost frames.
+const LOST: u64 = 1 << 32;
+
 /// Counts its calls, records the largest call and whether a call is running, panics (with a fixed message, which
-/// needs no allocation) on call `panic_at`, records its drop.
+/// needs no allocation) on call `panic_at`, records its drop. Once `after` is [`ARMED`], the next call writes its
+/// time flags there, and [`LOST`] if it reported lost frames.
 struct Probe {
+    after: Arc<AtomicU64>,
     calls: Arc<AtomicU64>,
     largest: Arc<AtomicU64>,
     in_call: Arc<AtomicBool>,
@@ -73,6 +80,12 @@ impl Process for Probe {
     fn prepare(&mut self, _: &Granted) {}
     fn process(&mut self, io: &mut Io<'_>) {
         self.in_call.store(true, Ordering::SeqCst);
+        // Before the call is counted, so whoever sees the count sees this too.
+        let lost = if io.time.lost_frames == 0 { 0 } else { LOST };
+        let seen = u64::from(io.time.flags) | lost;
+        let _ = self
+            .after
+            .compare_exchange(ARMED, seen, Ordering::SeqCst, Ordering::SeqCst);
         let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
         self.largest.fetch_max(io.frames as u64, Ordering::SeqCst);
         if n == self.panic_at {
@@ -91,6 +104,7 @@ impl Drop for Probe {
 }
 
 struct Handles {
+    after: Arc<AtomicU64>,
     calls: Arc<AtomicU64>,
     largest: Arc<AtomicU64>,
     in_call: Arc<AtomicBool>,
@@ -99,12 +113,14 @@ struct Handles {
 
 fn probe(panic_at: u64) -> (Box<dyn Process>, Handles) {
     let h = Handles {
+        after: Arc::default(),
         calls: Arc::default(),
         largest: Arc::default(),
         in_call: Arc::default(),
         dropped: Arc::default(),
     };
     let p = Probe {
+        after: h.after.clone(),
         calls: h.calls.clone(),
         largest: h.largest.clone(),
         in_call: h.in_call.clone(),
@@ -304,6 +320,9 @@ pub fn a_panic_poisons<H: Host>(host: &H, e: &Expect) {
 
 /// A backend that can pause: no new call while paused, calls again after resuming, the same grant.
 /// One that cannot says so and plays on.
+///
+/// The app asked for this stop, so the first call after it is not a gap: it carries no [`DISCONTINUITY`] and no
+/// lost frames. That flag is for a gap nobody announced.
 pub fn pauses_and_resumes<H: Host>(host: &H, e: &Expect) {
     let name = host.name();
     let mut r = e.request();
@@ -326,10 +345,22 @@ pub fn pauses_and_resumes<H: Host>(host: &H, e: &Expect) {
         "{name}: no call while paused"
     );
     assert!(!s.is_stopped(), "{name}: a pause keeps the grant");
+    h.after.store(ARMED, Ordering::SeqCst);
     assert_eq!(s.resume(), Ok(()), "{name}: a resume");
     wait_for(e, "a call after resuming", || {
         h.calls.load(Ordering::SeqCst) > at
     });
+    let after = h.after.load(Ordering::SeqCst);
+    assert_eq!(
+        after & u64::from(DISCONTINUITY),
+        0,
+        "{name}: the first call after a pause the app asked for is not flagged as a discontinuity"
+    );
+    assert_eq!(
+        after & LOST,
+        0,
+        "{name}: the first call after a pause the app asked for reports no lost frames"
+    );
     assert_eq!(s.pause(), Ok(()), "{name}: a second pause");
     s.close();
     assert!(

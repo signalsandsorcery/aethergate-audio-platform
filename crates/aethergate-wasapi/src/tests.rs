@@ -109,18 +109,32 @@ struct SimCapture {
     position: u64,
     cur: Vec<u8>,
     ready: bool,
+    /// The client has been stopped at least once.
+    stopped: bool,
+    /// The next steady packet is the first after a restart.
+    restarted: bool,
 }
+
+/// How far the simulated device's position moves on while its client is stopped.
+const STOPPED_FRAMES: u64 = 4_800;
 
 impl Capture for SimCapture {
     fn buffer_frames(&self) -> u32 {
         self.buffer
     }
+    // The worst a real endpoint may do across a stop the app asked for: its position keeps counting, and the first
+    // packet after the restart carries the discontinuity flag (which is undefined there).
     fn start(&mut self) -> Result<(), ApiError> {
+        if std::mem::take(&mut self.stopped) {
+            self.position += STOPPED_FRAMES;
+            self.restarted = true;
+        }
         self.running = true;
         Ok(())
     }
     fn stop(&mut self) -> Result<(), ApiError> {
         self.running = false;
+        self.stopped = true;
         Ok(())
     }
     fn wait(&mut self, timeout_ms: u32) -> Result<Woke, ApiError> {
@@ -145,9 +159,14 @@ impl Capture for SimCapture {
             p
         } else if self.dev.steady.load(Ordering::SeqCst) {
             let frames = self.shape.period_frames;
+            let flags = if std::mem::take(&mut self.restarted) {
+                FLAG_DISCONTINUITY
+            } else {
+                0
+            };
             Pkt {
                 frames,
-                flags: 0,
+                flags,
                 position: self.position,
                 data: f32_bytes(0.25, frames as usize * usize::from(self.shape.channels)),
             }
@@ -202,6 +221,8 @@ impl Api for Sim {
             position: 0,
             cur: Vec::new(),
             ready: false,
+            stopped: false,
+            restarted: false,
         })
     }
 }
@@ -590,7 +611,8 @@ fn a_paused_stream_stops_its_client_and_resumes_on_the_same_grant() {
     until("a call after resuming", || {
         seen.calls.load(Ordering::SeqCst) > at
     });
-    // A resume restarts the position check: the frames the paused client never captured are not a loss.
+    // A resume restarts the position check: the frames the paused client never captured are not a loss, though the
+    // simulated device's position moved on and its first packet back is flagged.
     assert_eq!(seen.lost.load(Ordering::SeqCst), 0);
     s.close();
 }
