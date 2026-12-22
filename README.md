@@ -30,8 +30,9 @@ A device that disappears, or that another app changes, stops the stream and post
 
 **Tested:** every backend runs the same contract checks. CoreAudio, cpal and WASAPI run them against a simulated device. On Linux, cpal also
 runs them against a real JACK server, and it was tried against a real PulseAudio that was killed, stopped and frozen. Calls to the
-real CoreAudio and WASAPI are not covered by automated tests. **Playback has not been tried on a real Mac or Windows device
-yet, and recording not on any real device.** On Linux and Windows, playing never opens an input. The portable crate also builds for the web, Android and iOS.
+real CoreAudio and WASAPI are not covered by automated tests. **Tried by hand on real output devices on 2026-12-22, macOS (a
+Mac mini's built-in speakers) and Windows (a Realtek output, WASAPI shared mode): streams opened, called back on time, paused and
+resumed. No test has measured the sound that left the device, and recording has not been tried on any real device.** On Linux and Windows, playing never opens an input. The portable crate also builds for the web, Android and iOS.
 
 ## Start
 
