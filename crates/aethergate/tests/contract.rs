@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use aethergate::contract::Expect;
 use aethergate::{
-    Change, Configure, DISCONTINUITY, DeviceChoice, DeviceId, DeviceInfo, Direction, Event,
-    EventSink, FakeHost, Granted, Host, HostError, Interruption, Io, IoTime, Mode, Offline,
+    CLOCK_RESET, Change, Configure, DISCONTINUITY, DeviceChoice, DeviceId, DeviceInfo, Direction,
+    Event, EventSink, FakeHost, Granted, Host, HostError, Interruption, Io, IoTime, Mode, Offline,
     OpenError, OpenRequest, Process, RoleReport, Script, Stream, ThreadClass, Want, Watch,
 };
 
@@ -402,12 +402,25 @@ impl Host for Forgetful {
 /// The contract's pause check has teeth: a backend that flags the first call after a pause the app asked for
 /// fails it.
 #[test]
-#[should_panic(expected = "is not flagged as a discontinuity")]
+#[should_panic(expected = "carries no clock flag")]
 fn a_backend_that_flags_a_pause_it_was_asked_for_fails_the_contract() {
     let e = Expect::new(DeviceChoice::Default, Direction::Output, 22_050, 8, 48);
     let host = Forgetful {
         host: FakeHost::default(),
         mark: |t| t.flags |= DISCONTINUITY,
+    };
+    aethergate::contract::pauses_and_resumes(&host, &e);
+}
+
+/// Any clock flag fails it, not only a discontinuity: a backend that lets its device's restart at zero show as a
+/// clock reset.
+#[test]
+#[should_panic(expected = "carries no clock flag")]
+fn a_backend_that_shows_a_pause_it_was_asked_for_as_a_clock_reset_fails_the_contract() {
+    let e = Expect::new(DeviceChoice::Default, Direction::Output, 22_050, 8, 48);
+    let host = Forgetful {
+        host: FakeHost::default(),
+        mark: |t| t.flags |= CLOCK_RESET,
     };
     aethergate::contract::pauses_and_resumes(&host, &e);
 }

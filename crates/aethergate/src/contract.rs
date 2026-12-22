@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::{
-    Configure, DISCONTINUITY, DeviceChoice, Direction, FLOOR_PERIOD_NS, Granted, Host, HostError,
-    Io, OpenError, OpenRequest, Process, Stream, Want,
+    Configure, DeviceChoice, Direction, FLOOR_PERIOD_NS, Granted, Host, HostError, Io, OpenError,
+    OpenRequest, Process, Stream, Want,
 };
 
 /// What the checks may assume about the device a host opens.
@@ -321,8 +321,10 @@ pub fn a_panic_poisons<H: Host>(host: &H, e: &Expect) {
 /// A backend that can pause: no new call while paused, calls again after resuming, the same grant.
 /// One that cannot says so and plays on.
 ///
-/// The app asked for this stop, so the first call after it is not a gap: it carries no [`DISCONTINUITY`] and no
-/// lost frames. That flag is for a gap nobody announced.
+/// The app asked for this stop, so the first call after it is not a gap: it carries no clock flag at all (no
+/// [`crate::DISCONTINUITY`], no [`crate::CLOCK_RESET`], no [`crate::LOST_ESTIMATED`]) and no lost frames. Those are
+/// for what nobody announced. A backend whose device starts counting from zero again re-bases its positions, so
+/// the stream's clock goes on.
 ///
 /// The same holds for a stop the system announces ([`crate::Event::Interrupted`], then [`crate::Event::Resumed`]).
 /// A host cannot be made to interrupt through [`Host`], so that case stays a test of each backend, on its own
@@ -356,9 +358,9 @@ pub fn pauses_and_resumes<H: Host>(host: &H, e: &Expect) {
     });
     let after = h.after.load(Ordering::SeqCst);
     assert_eq!(
-        after & u64::from(DISCONTINUITY),
+        after & u64::from(u32::MAX),
         0,
-        "{name}: the first call after a pause the app asked for is not flagged as a discontinuity"
+        "{name}: the first call after a pause the app asked for carries no clock flag"
     );
     assert_eq!(
         after & LOST,
