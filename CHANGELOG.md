@@ -73,10 +73,6 @@
 - `LatencyReport` has `output_safety_frames`, and `output_device_frames` no longer includes the safety offset.
 - `aethergate` depends on `runecraft-core` alone, the part of Runecraft that needs no operating system.
 - `aethergate-coreaudio` loads CoreAudio the first time a device is asked for.
-- Fixed: a panic in `process` marks the stream poisoned before it is counted, so a reader that sees
-  `Counters::panics` rise always sees `Stream::is_poisoned`. Before, the count came first, with the zeroing of the
-  call's output between the two, and a reader could see a counted panic on a stream not yet poisoned (the host
-  contract's `a_panic_poisons` could fail by it).
 
 ## 0.1.0
 
