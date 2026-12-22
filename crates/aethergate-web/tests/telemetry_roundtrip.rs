@@ -35,8 +35,14 @@ impl Process for MeteredToneProcess {
         }
 
         self.phase += frames as u64;
-        let pushed = self.ring_out.push_interleaved(&io.output[..frames * channels]);
-        assert_eq!(pushed, frames * channels, "SAB transport ring must not overflow");
+        let pushed = self
+            .ring_out
+            .push_interleaved(&io.output[..frames * channels]);
+        assert_eq!(
+            pushed,
+            frames * channels,
+            "SAB transport ring must not overflow"
+        );
 
         let rms = (sum_sq / frames.max(1) as f32).sqrt();
         let ok = self.meters.push(MeterSnapshot {
