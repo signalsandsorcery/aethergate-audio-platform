@@ -26,7 +26,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aethergate::Direction;
 
@@ -236,6 +236,8 @@ struct Proc {
     off: Option<(Direction, usize)>,
     running: bool,
     at: u64,
+    /// When it was last stopped: the device's clock counts on from there.
+    stopped: Option<Instant>,
     thread: Option<Thread>,
 }
 
@@ -777,6 +779,7 @@ impl Hal for SimHal {
             off: None,
             running: false,
             at: 0,
+            stopped: None,
             thread: None,
         });
         Ok(IoProcId(id))
@@ -804,14 +807,21 @@ impl Hal for SimHal {
     fn start(&mut self, dev: hal::DeviceId, id: IoProcId) -> Result<(), HalError> {
         {
             let mut w = self.0.world();
-            let inputs = w.slot(dev)?.dev.inputs.len();
+            let d = &w.slot(dev)?.dev;
+            let (inputs, rate, block) = (d.inputs.len(), d.rate, d.block);
             if w.fails(SimFailure::Start) {
                 return Err(FAILED);
             }
             w.calls.push(SimCall::Start(SimId(dev)));
             let p = w.proc_mut(id)?;
             p.running = true;
-            p.at = 0;
+            // A device's clock does not stand still while a stream rests: by the next start it has counted on, by the
+            // time that passed and never by less than one block. A backend that forgets to say that it stopped the
+            // device itself then reports a gap, as on a real device.
+            if let Some(since) = p.stopped.take() {
+                let passed = (since.elapsed().as_secs_f64() * f64::from(rate)) as u64;
+                p.at += passed.max(u64::from(block));
+            }
             let off = match p.off {
                 Some((Direction::Input, n)) => n,
                 _ => 0,
@@ -842,7 +852,10 @@ impl Hal for SimHal {
                 return Err(FAILED);
             }
             w.calls.push(SimCall::Stop(SimId(dev)));
-            w.proc_mut(id)?.running = false;
+            let p = w.proc_mut(id)?;
+            if std::mem::take(&mut p.running) {
+                p.stopped = Some(Instant::now());
+            }
         }
         self.halt(id);
         Ok(())
