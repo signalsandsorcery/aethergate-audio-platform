@@ -3,13 +3,13 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aethergate::contract::Expect;
 use aethergate::{
-    Change, Configure, DeviceChoice, DeviceId, Direction, Event, EventSink, FakeHost, Granted,
-    Host, HostError, Interruption, Io, Mode, Offline, OpenError, OpenRequest, Process, RoleReport,
-    Script, ThreadClass, Want,
+    CLOCK_RESET, Change, Configure, DISCONTINUITY, DeviceChoice, DeviceId, DeviceInfo, Direction,
+    Event, EventSink, FakeHost, Granted, Host, HostError, Interruption, Io, IoTime, Mode, Offline,
+    OpenError, OpenRequest, Process, RoleReport, Script, Stream, ThreadClass, Want, Watch,
 };
 
 /// Counts calls, fills its output with its call number, panics on call `panic_at`, records its drop.
@@ -346,6 +346,95 @@ fn the_driver_shaped_calls_are_unsupported_where_absent() {
 fn the_fake_device_keeps_the_generic_contract() {
     let e = Expect::new(DeviceChoice::Default, Direction::Output, 22_050, 8, 48);
     aethergate::contract::all(&FakeHost::default(), &e);
+}
+
+/// The fake host, except that the first call after a silence of 40 ms or more is marked the way a backend that
+/// forgot the stop was asked for would mark it: `mark` changes that call's time.
+struct Forgetful {
+    host: FakeHost,
+    mark: fn(&mut IoTime),
+}
+
+/// Applies `mark` to a call that comes 40 ms or more after the one before.
+struct MarkAfterSilence {
+    inner: Box<dyn Process>,
+    mark: fn(&mut IoTime),
+    last: Option<Instant>,
+}
+
+impl Process for MarkAfterSilence {
+    fn prepare(&mut self, g: &Granted) {
+        self.inner.prepare(g);
+    }
+    fn process(&mut self, io: &mut Io<'_>) {
+        let now = Instant::now();
+        if self
+            .last
+            .is_some_and(|t| now.duration_since(t) >= Duration::from_millis(40))
+        {
+            (self.mark)(&mut io.time);
+        }
+        self.last = Some(now);
+        self.inner.process(io);
+    }
+}
+
+impl Host for Forgetful {
+    fn name(&self) -> &str {
+        "forgetful"
+    }
+    fn devices(&self) -> Result<Vec<DeviceInfo>, HostError> {
+        self.host.devices()
+    }
+    fn watch(&self, sink: EventSink) -> Result<Watch, HostError> {
+        self.host.watch(sink)
+    }
+    fn open(&self, req: &OpenRequest, process: Box<dyn Process>) -> Result<Stream, OpenError> {
+        let marked = MarkAfterSilence {
+            inner: process,
+            mark: self.mark,
+            last: None,
+        };
+        self.host.open(req, Box::new(marked))
+    }
+}
+
+/// The contract's pause check has teeth: a backend that flags the first call after a pause the app asked for
+/// fails it.
+#[test]
+#[should_panic(expected = "carries no clock flag")]
+fn a_backend_that_flags_a_pause_it_was_asked_for_fails_the_contract() {
+    let e = Expect::new(DeviceChoice::Default, Direction::Output, 22_050, 8, 48);
+    let host = Forgetful {
+        host: FakeHost::default(),
+        mark: |t| t.flags |= DISCONTINUITY,
+    };
+    aethergate::contract::pauses_and_resumes(&host, &e);
+}
+
+/// Any clock flag fails it, not only a discontinuity: a backend that lets its device's restart at zero show as a
+/// clock reset.
+#[test]
+#[should_panic(expected = "carries no clock flag")]
+fn a_backend_that_shows_a_pause_it_was_asked_for_as_a_clock_reset_fails_the_contract() {
+    let e = Expect::new(DeviceChoice::Default, Direction::Output, 22_050, 8, 48);
+    let host = Forgetful {
+        host: FakeHost::default(),
+        mark: |t| t.flags |= CLOCK_RESET,
+    };
+    aethergate::contract::pauses_and_resumes(&host, &e);
+}
+
+/// And so does one that reports frames lost across that pause.
+#[test]
+#[should_panic(expected = "reports no lost frames")]
+fn a_backend_that_counts_a_pause_it_was_asked_for_as_lost_frames_fails_the_contract() {
+    let e = Expect::new(DeviceChoice::Default, Direction::Output, 22_050, 8, 48);
+    let host = Forgetful {
+        host: FakeHost::default(),
+        mark: |t| t.lost_frames = 480,
+    };
+    aethergate::contract::pauses_and_resumes(&host, &e);
 }
 
 /// `Configure`: under `ReadOnly` (the default) the device's own rate is kept: a `Prefer` of another offered rate
