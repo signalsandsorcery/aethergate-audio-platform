@@ -28,12 +28,14 @@ pub mod contract;
 mod error;
 mod fake;
 mod host;
+mod rate;
 pub mod runner;
 mod types;
 
 pub use error::{HostError, OpenError};
 pub use fake::{FakeDriver, FakeHost, Offline, Script};
 pub use host::{CounterValues, Counters, EventSink, Host, Process, Stream, Watch};
+pub use rate::{MeasuredRate, RateMeter, drift_ppm};
 pub use types::*;
 
 /// The shortest period an open accepts: 666,666 ns (32 frames at 48 kHz). A shorter one is

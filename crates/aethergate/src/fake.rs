@@ -11,6 +11,7 @@ use crate::{
     Change, Configure, DeviceChoice, DeviceId, DeviceInfo, DeviceSettings, Direction, Event,
     EventSink, Granted, Host, HostError, Interruption, IoTime, LatencyReport, Mode, OpenError,
     OpenRequest, Process, RoleReport, SampleFormat, Stream, ThreadClass, Transport, Want, Watch,
+    now_ns,
 };
 
 /// What a [`FakeHost`] offers and refuses.
@@ -238,6 +239,7 @@ fn grant(script: &Script, req: &OpenRequest) -> Result<Granted, OpenError> {
         server_mediated: Some(false),
         clock_domain: None,
         capture_time: false,
+        device_time: true,
         shared_cycle: None,
         generation: 0,
     })
@@ -290,6 +292,15 @@ impl FakeHost {
     }
 }
 
+/// When the first of a call's `frames` is at the fake device: heard one call's length from now, or captured one ago.
+fn at_device(direction: Direction, frames: usize, rate: u32) -> u64 {
+    let length = frames as u64 * 1_000_000_000 / u64::from(rate.max(1));
+    match direction {
+        Direction::Input => now_ns().saturating_sub(length),
+        _ => now_ns() + length,
+    }
+}
+
 impl Host for FakeHost {
     fn name(&self) -> &str {
         "fake"
@@ -329,6 +340,7 @@ impl Host for FakeHost {
         let (current, held) = (runner.current(), runner.held());
         let quit = Arc::new(AtomicBool::new(false));
         let q2 = quit.clone();
+        let (direction, rate) = (granted.direction, granted.rate);
         let (frames, ch) = (
             granted.period_frames as usize,
             usize::from(granted.channels),
@@ -354,6 +366,7 @@ impl Host for FakeHost {
                     let time = IoTime {
                         device_frame: (n - 1) * frames as u64,
                         host_ns: t0.elapsed().as_nanos() as u64,
+                        device_ns: Some(at_device(direction, frames, rate)),
                         lost_frames: 0,
                         flags: 0,
                     };
@@ -506,6 +519,7 @@ impl FakeDriver {
             }
             return out;
         }
+        let rate = self.current.lock().unwrap().rate;
         let mut g = self.shared.lock().unwrap();
         let Some(r) = g.as_mut() else {
             return Vec::new();
@@ -513,6 +527,7 @@ impl FakeDriver {
         let time = IoTime {
             device_frame: self.device_frame,
             host_ns: self.started.elapsed().as_nanos() as u64,
+            device_ns: Some(at_device(self.req.direction, frames, rate)),
             lost_frames: 0,
             flags: 0,
         };
@@ -677,6 +692,7 @@ impl Offline {
             server_mediated: Some(false),
             clock_domain: None,
             capture_time: false,
+            device_time: false,
             shared_cycle: None,
             generation: 0,
         };
@@ -698,6 +714,7 @@ impl Offline {
         let time = IoTime {
             device_frame: self.frame,
             host_ns: 0,
+            device_ns: None,
             lost_frames: 0,
             flags: 0,
         };

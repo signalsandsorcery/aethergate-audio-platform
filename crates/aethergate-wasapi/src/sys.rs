@@ -30,6 +30,7 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize, STGM_READ,
 };
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
 };
@@ -463,6 +464,22 @@ impl Api for Com {
     }
 }
 
+/// The performance counter now, in the units of a packet's time.
+fn performance_counter_100ns() -> u64 {
+    // Constant from boot; read once.
+    static FREQUENCY: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    let hz = *FREQUENCY.get_or_init(|| {
+        let mut hz = 0;
+        // SAFETY: writes one integer; it cannot fail on a supported Windows.
+        let _ = unsafe { QueryPerformanceFrequency(&mut hz) };
+        hz.max(1)
+    });
+    let mut ticks = 0;
+    // SAFETY: writes one integer; it cannot fail on a supported Windows.
+    let _ = unsafe { QueryPerformanceCounter(&mut ticks) };
+    (ticks.max(0) as u128 * 10_000_000 / hz as u128) as u64
+}
+
 /// An owned event handle.
 struct Event(HANDLE);
 
@@ -545,6 +562,7 @@ impl Capture for ComCapture {
             flags,
             device_position: position,
             qpc_100ns: qpc,
+            age_100ns: performance_counter_100ns().saturating_sub(qpc),
         }))
     }
 

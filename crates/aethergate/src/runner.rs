@@ -71,6 +71,7 @@ pub struct Runner {
     channels: usize,
     max_frames: usize,
     period_ns: u64,
+    rate: u64,
     last_start_ns: Option<u64>,
     counters: Arc<Counters>,
     stopped: Arc<AtomicBool>,
@@ -98,12 +99,15 @@ impl Runner {
         events: Option<EventSink>,
     ) -> Runner {
         process.prepare(granted);
+        // The clock's first reading, which may wait, is made here and never in a call.
+        crate::now_ns();
         let rate = u64::from(granted.rate.max(1));
         Runner {
             process,
             channels: usize::from(granted.channels),
             max_frames: granted.max_frames_per_call as usize,
             period_ns: u64::from(granted.period_frames) * 1_000_000_000 / rate,
+            rate,
             last_start_ns: None,
             counters: Arc::new(Counters::default()),
             stopped: Arc::new(AtomicBool::new(false)),
@@ -142,6 +146,7 @@ impl Runner {
         self.channels = usize::from(granted.channels);
         self.max_frames = granted.max_frames_per_call as usize;
         self.period_ns = u64::from(granted.period_frames) * 1_000_000_000 / rate;
+        self.rate = rate;
         self.last_start_ns = None;
         // `--cfg mutant_regrant_no_clock_reset` drops the flags: the recreate test fails.
         self.reset_next = !cfg!(mutant_regrant_no_clock_reset);
@@ -259,6 +264,13 @@ impl Runner {
                 time: IoTime {
                     device_frame: time.device_frame + done as u64,
                     host_ns: time.host_ns,
+                    // `--cfg mutant_runner_split_device_time` gives every part the call's: the split test fails.
+                    device_ns: if cfg!(mutant_runner_split_device_time) {
+                        time.device_ns
+                    } else {
+                        time.device_ns
+                            .map(|ns| ns + done as u64 * 1_000_000_000 / self.rate)
+                    },
                     // Told once, with the first part of a split call.
                     lost_frames: if done == 0 { time.lost_frames } else { 0 },
                     flags,
@@ -737,6 +749,7 @@ mod tests {
             server_mediated: None,
             clock_domain: None,
             capture_time: false,
+            device_time: false,
             shared_cycle: None,
             generation: 0,
         }
@@ -779,6 +792,7 @@ mod tests {
         IoTime {
             device_frame: 0,
             host_ns: ns,
+            device_ns: None,
             lost_frames: 0,
             flags: 0,
         }
@@ -795,6 +809,31 @@ mod tests {
         assert!(out.iter().all(|s| *s == 1.0));
         assert_eq!(r.counters().splits.load(Ordering::Relaxed), 1);
         assert_eq!(r.counters().frames.load(Ordering::Relaxed), 150);
+    }
+
+    /// Each part of a split call carries its own first frame's device time (`--cfg mutant_runner_split_device_time`
+    /// fails this).
+    #[test]
+    fn a_split_call_moves_the_device_time_with_the_frames() {
+        struct Times(Arc<Mutex<Vec<Option<u64>>>>);
+        impl Process for Times {
+            fn prepare(&mut self, _g: &Granted) {}
+            fn process(&mut self, io: &mut Io<'_>) {
+                if let Ok(mut t) = self.0.try_lock() {
+                    t.push(io.time.device_ns);
+                }
+            }
+        }
+        let seen = Arc::new(Mutex::new(Vec::with_capacity(8)));
+        // 48 frames at 48 kHz: one millisecond a part.
+        let mut r = Runner::new(Box::new(Times(seen.clone())), &granted(48), None);
+        let mut out = vec![0.0f32; 120 * 2];
+        r.run(120, &mut out, &[], t(1).at_device(5_000_000));
+        r.run(48, &mut out, &[], t(2));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [Some(5_000_000), Some(6_000_000), Some(7_000_000), None]
+        );
     }
 
     /// Whoever sees a panic counted also sees the stream poisoned: the flag is set before the count

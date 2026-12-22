@@ -66,6 +66,7 @@ use aethergate::{
     Change, Configure, Counters, DISCONTINUITY, DeviceChoice, DeviceId, DeviceInfo, DeviceSettings,
     Direction, Event, EventSink, Granted, Host, HostError, IoTime, Mode, OnChange, OpenError,
     OpenRequest, Process, RoleReport, SampleFormat, Stream, ThreadClass, Transport, Want, Watch,
+    now_ns,
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SizedSample};
@@ -713,6 +714,8 @@ struct Callback {
     device_frame: u64,
     discontinuity: Arc<AtomicBool>,
     t0: Instant,
+    /// When the current call's first frame is at the device, on [`now_ns`]'s clock.
+    device_ns: u64,
     counters: Arc<Counters>,
     /// The priming call's promotion was granted.
     promoted: bool,
@@ -789,9 +792,21 @@ impl Callback {
             self.t0.elapsed().as_nanos() as u64,
             flags,
         )
+        .at_device(self.device_ns + at as u64 * 1_000_000_000 / u64::from(self.rate.max(1)))
     }
 
-    fn output<T: SizedSample + FromSample<f32>>(&mut self, data: &mut [T]) {
+    /// One output call; its first frame is heard `lead` after the call.
+    fn output<T: SizedSample + FromSample<f32>>(&mut self, data: &mut [T], lead: Duration) {
+        // cpal's instants share no origin between streams, but their distance is good: it is laid on the clock all
+        // streams share. Mutations: `mutant_cpal_device_time_is_the_call` drops the distance,
+        // `mutant_cpal_device_time_sign` turns it round.
+        self.device_ns = if cfg!(mutant_cpal_device_time_is_the_call) {
+            now_ns()
+        } else if cfg!(mutant_cpal_device_time_sign) {
+            now_ns().saturating_sub(lead.as_nanos() as u64)
+        } else {
+            now_ns() + lead.as_nanos() as u64
+        };
         let ch = self.channels;
         let frames = data.len() / ch;
         if self.prime() {
@@ -832,10 +847,12 @@ impl Callback {
         self.paced(frames);
     }
 
-    fn input<T: SizedSample>(&mut self, data: &[T])
+    /// One input call; its first frame was captured `age` before the call.
+    fn input<T: SizedSample>(&mut self, data: &[T], age: Duration)
     where
         f32: FromSample<T>,
     {
+        self.device_ns = now_ns().saturating_sub(age.as_nanos() as u64);
         let ch = self.channels;
         let frames = data.len() / ch;
         if self.prime() {
@@ -895,13 +912,19 @@ where
     let built = match direction {
         Direction::Output => device.build_output_stream(
             *config,
-            move |data: &mut [T], _: &cpal::OutputCallbackInfo| cb.output(data),
+            move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
+                let t = info.timestamp();
+                cb.output(data, t.playback.saturating_duration_since(t.callback));
+            },
             on_error,
             None,
         ),
         _ => device.build_input_stream(
             *config,
-            move |data: &[T], _: &cpal::InputCallbackInfo| cb.input(data),
+            move |data: &[T], info: &cpal::InputCallbackInfo| {
+                let t = info.timestamp();
+                cb.input(data, t.callback.saturating_duration_since(t.capture));
+            },
             on_error,
             None,
         ),
@@ -952,6 +975,7 @@ fn build_for(
         device_frame: 0,
         discontinuity: discontinuity.clone(),
         t0: Instant::now(),
+        device_ns: 0,
         counters: w.counters.clone(),
         promoted: false,
         server_thread: is_jack(id),
@@ -997,6 +1021,7 @@ fn grant_of(id: &DeviceId, direction: Direction, plan: &Plan) -> Granted {
     );
     granted.fallback = plan.fallback.clone();
     granted.role = RoleReport::Pending;
+    granted.device_time = true;
     granted.latency.buffer_frames = Some(plan.period);
     granted
 }
@@ -1927,12 +1952,15 @@ mod tests {
     fn callback_cost() {
         let mut cb = ramp_callback(256);
         let mut data = vec![0.0f32; 512];
-        cb.output::<f32>(&mut data);
+        cb.output::<f32>(&mut data, Duration::ZERO);
         let mut best = f64::MAX;
         for _ in 0..20 {
             let t = Instant::now();
             for _ in 0..100_000 {
-                cb.output::<f32>(std::hint::black_box(&mut data));
+                cb.output::<f32>(
+                    std::hint::black_box(&mut data),
+                    std::hint::black_box(Duration::from_millis(10)),
+                );
             }
             best = best.min(t.elapsed().as_secs_f64() * 1e9 / 100_000.0);
         }
@@ -1967,6 +1995,7 @@ mod tests {
             device_frame: 0,
             discontinuity: Arc::new(AtomicBool::new(false)),
             t0: Instant::now(),
+            device_ns: 0,
             counters: Arc::new(Counters::default()),
             promoted: false,
             server_thread: false,
@@ -2121,11 +2150,11 @@ mod tests {
             let log = pace.log.clone();
             cb.pace = Box::new(pace);
             let mut prime = [0.0f32; 128];
-            cb.output(&mut prime);
+            cb.output(&mut prime, Duration::ZERO);
             cb.promoted = promoted;
             let mut data = [0.0f32; 128];
             for _ in 0..3_000 {
-                cb.output(&mut data);
+                cb.output(&mut data, Duration::ZERO);
             }
             let log = log.read();
             let case = (promoted, demotes);
@@ -2159,9 +2188,9 @@ mod tests {
         let frames = PERIOD as usize * SCRATCH_PERIODS * 2 + 37;
         let mut cb = ramp_callback(PERIOD);
         let mut prime = vec![T::EQUILIBRIUM; PERIOD as usize * 2];
-        cb.output(&mut prime);
+        cb.output(&mut prime, Duration::ZERO);
         let mut data = vec![T::EQUILIBRIUM; frames * 2];
-        cb.output(&mut data);
+        cb.output(&mut data, Duration::ZERO);
         for (n, frame) in data.as_chunks::<2>().0.iter().enumerate() {
             let v = (n as u64 % 1024) as f32 / 1024.0;
             assert_eq!(

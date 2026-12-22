@@ -136,6 +136,8 @@ pub(crate) struct Packet<'a> {
     pub device_position: u64,
     /// The performance counter at its first frame, in 100 ns units.
     pub qpc_100ns: u64,
+    /// How long ago that was when the packet was read, in 100 ns units.
+    pub age_100ns: u64,
 }
 
 /// Whether the endpoint signalled before the wait's timeout.

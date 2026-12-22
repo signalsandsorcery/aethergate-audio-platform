@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use aethergate::runner::{Reopen, Runner, Standing, recreate_or_break};
 use aethergate::{
     Counters, DISCONTINUITY, DeviceId, Direction, Event, Granted, IoTime, LOST_ESTIMATED,
-    OpenError, OpenRequest, RoleReport, ThreadClass,
+    OpenError, OpenRequest, RoleReport, ThreadClass, now_ns,
 };
 
 use crate::api::{
@@ -70,6 +70,7 @@ pub(crate) fn grant_of(plan: &Plan, buffer_frames: u32, role: RoleReport) -> Gra
     granted.latency.buffer_frames = Some(buffer_frames);
     granted.latency.input_device_frames = Some(plan.period_frames);
     granted.server_mediated = Some(true);
+    granted.device_time = true;
     // A shared-mode capture client runs on its own engine period, never in one IO cycle with an output.
     granted.shared_cycle = Some(false);
     granted
@@ -415,7 +416,7 @@ impl<'f> Loop<'f> {
         runner: &mut Runner,
         counters: &Counters,
     ) -> Result<bool, ApiError> {
-        let (frames, flags, position, qpc) = {
+        let (frames, flags, position, qpc, captured) = {
             let Some(p) = cap.next()? else {
                 return Ok(false);
             };
@@ -426,10 +427,25 @@ impl<'f> Loop<'f> {
             } else {
                 to_f32(self.format, p.data, &mut self.buf[..samples]);
             }
-            (frames, p.flags, p.device_position, p.qpc_100ns)
+            (
+                frames,
+                p.flags,
+                p.device_position,
+                p.qpc_100ns,
+                now_ns().saturating_sub(p.age_100ns.saturating_mul(100)),
+            )
         };
         cap.release(frames as u32)?;
-        let time = self.s.time(frames as u64, flags, position, qpc);
+        let mut time = self.s.time(frames as u64, flags, position, qpc);
+        // A packet whose times the system marks unreliable has none. `--cfg mutant_wasapi_device_time_is_the_read`
+        // gives the time the packet was read: the device-time test fails.
+        if flags & FLAG_TIMESTAMP_ERROR == 0 {
+            time = time.at_device(if cfg!(mutant_wasapi_device_time_is_the_read) {
+                now_ns()
+            } else {
+                captured
+            });
+        }
         if time.flags & DISCONTINUITY != 0 && !cfg!(mutant_wasapi_discontinuity_uncounted) {
             Counters::bump(&counters.input_discontinuities);
         }

@@ -106,6 +106,9 @@ impl Sim {
     }
 }
 
+/// How long before it is read a simulated packet was captured: 25 ms.
+const AGE_100NS: u64 = 250_000;
+
 struct SimCapture {
     dev: Arc<Dev>,
     shape: Shape,
@@ -191,6 +194,7 @@ impl Capture for SimCapture {
             flags: p.flags,
             device_position: p.position,
             qpc_100ns: p.position * 10_000_000 / u64::from(self.shape.rate),
+            age_100ns: AGE_100NS,
         }))
     }
     fn release(&mut self, _frames: u32) -> Result<(), ApiError> {
@@ -305,6 +309,42 @@ fn the_generic_contract_holds() {
     let host = HostOf::new(Sim::new());
     let e = Expect::new(DeviceChoice::Default, Direction::Input, 44_100, 3, 480);
     contract::all(&host, &e);
+}
+
+/// A packet is placed when it was captured, not when it was read. (`--cfg mutant_wasapi_device_time_is_the_read` fails
+/// this.)
+#[test]
+fn a_packets_first_frame_is_placed_when_it_was_captured() {
+    /// The shortest distance seen back from a call to its first frame: a late thread only lengthens it.
+    struct Behind(Arc<AtomicU64>, Arc<AtomicU64>);
+    impl Process for Behind {
+        fn prepare(&mut self, _: &Granted) {}
+        fn process(&mut self, io: &mut Io<'_>) {
+            let at = io.time.device_ns.unwrap_or(0);
+            self.0
+                .fetch_min(aethergate::now_ns().saturating_sub(at), Ordering::SeqCst);
+            self.1.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let host = HostOf::new(Sim::new());
+    // The packets are 25 ms old: the shared clock must be older.
+    aethergate::now_ns();
+    std::thread::sleep(Duration::from_millis(50));
+    let (behind, calls) = (
+        Arc::new(AtomicU64::new(u64::MAX)),
+        Arc::new(AtomicU64::new(0)),
+    );
+    let s = host
+        .open(&input(), Box::new(Behind(behind.clone(), calls.clone())))
+        .unwrap();
+    assert!(s.granted().device_time);
+    until("ten calls", || calls.load(Ordering::SeqCst) >= 10);
+    s.close();
+    let behind = behind.load(Ordering::SeqCst) / 100;
+    assert!(
+        (AGE_100NS..AGE_100NS + 50_000).contains(&behind),
+        "{behind}"
+    );
 }
 
 /// The simulated endpoints, as the contract's scripted checks drive them.

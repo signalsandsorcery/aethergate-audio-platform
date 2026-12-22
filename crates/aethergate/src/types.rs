@@ -395,6 +395,9 @@ pub struct Granted {
     /// monotonic clock, as the device reports it (for a call the device gives no time for, when the call began).
     /// `false`: the backend cannot say, and `host_ns` may be when the call began.
     pub capture_time: bool,
+    /// Calls carry [`IoTime::device_ns`], when their first frame is at the device (all but a call the device gives no
+    /// time for). `false`: it is always `None`.
+    pub device_time: bool,
     /// `Some(true)` when an input and an output stream on this one device are called in the same IO cycle, on the
     /// device's one IO thread, one after the other, so they share one rate, one period and one time budget; `None`
     /// when not known (separate streams, each with its own cycle).
@@ -433,6 +436,7 @@ impl Granted {
             server_mediated: None,
             clock_domain: None,
             capture_time: false,
+            device_time: false,
             shared_cycle: None,
             generation: 0,
         }
@@ -446,6 +450,16 @@ pub const CLOCK_RESET: u32 = 1 << 1;
 /// `IoTime::flags`: [`IoTime::lost_frames`] is an estimate, not the device's own count.
 pub const LOST_ESTIMATED: u32 = 1 << 2;
 
+/// The process's one clock for [`IoTime::device_ns`]: monotonic nanoseconds since the clock's first reading. No
+/// allocation, and no lock after that first reading, which every stream's open makes.
+pub fn now_ns() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_nanos() as u64
+}
+
 /// When a callback's audio is: the device's own frame counter and a monotonic time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -455,6 +469,11 @@ pub struct IoTime {
     /// A monotonic time, in nanoseconds: on an input stream, when the call's first frame was captured, where the device
     /// says; otherwise when the call began.
     pub host_ns: u64,
+    /// When the call's first frame is at the device, on [`now_ns`]'s clock: captured (an input stream) or heard (an
+    /// output stream), as far as the system reports the device's latency. Every stream of the process shares that
+    /// clock, so an input frame and an output frame can be placed against each other. `None` when the backend cannot
+    /// say ([`Granted::device_time`]).
+    pub device_ns: Option<u64>,
     /// Input frames lost since the previous call.
     pub lost_frames: u64,
     /// [`DISCONTINUITY`], [`CLOCK_RESET`] and [`LOST_ESTIMATED`].
@@ -467,9 +486,16 @@ impl IoTime {
         IoTime {
             device_frame,
             host_ns,
+            device_ns: None,
             lost_frames: 0,
             flags,
         }
+    }
+
+    /// The same time, its first frame being at the device at `ns` on [`now_ns`]'s clock.
+    pub fn at_device(mut self, ns: u64) -> IoTime {
+        self.device_ns = Some(ns);
+        self
     }
 
     /// The same time, after `frames` lost input frames.

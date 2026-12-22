@@ -40,6 +40,10 @@
   reads per wake. A stream held after a lost default is open on the new default and not started: no microphone is
   captured until `Stream::release_hold`. An invalidated client on an endpoint still listed now ends an
   `OnChange::Stop` stream with `Event::ResetRequest` (it was `Event::Lost`).
+- `IoTime::device_ns`: when a call's first frame is captured or heard, on one clock (`now_ns`) that every stream of the
+  process shares, so a recording can be lined up with what was playing. `Granted::device_time` says whether a backend
+  gives it: `aethergate-cpal` and `aethergate-wasapi` do. `RateMeter` and `drift_ppm` measure from those times how far
+  two devices drift apart.
 - `contract::Bench` and `contract::all_scripted`: two checks no real device can be asked for, run on a backend's scripted
   device. A stream that ends with its device still listed asks for a reset and one whose device is gone is lost; a stream
   held after a lost default is not called, and a held input's new device is not started, until the hold is released.

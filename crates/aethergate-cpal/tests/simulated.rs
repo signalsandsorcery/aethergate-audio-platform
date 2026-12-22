@@ -139,10 +139,11 @@ impl DeviceTrait for Sim {
         let period = Duration::from_secs_f64(f64::from(frames) / f64::from(config.sample_rate));
         let thread = std::thread::spawn(move || {
             let mut buffer = vec![0.0f32; frames as usize * 2];
-            let zero = cpal::StreamInstant::ZERO;
+            // A stream's own clock, with an origin of its own, and frames heard 25 ms after their call.
+            let callback = cpal::StreamInstant::from_nanos(1_000_000_000_000);
             let info = cpal::OutputCallbackInfo::new(cpal::OutputStreamTimestamp {
-                callback: zero,
-                playback: zero,
+                callback,
+                playback: callback + LEAD,
             });
             while !ended.load(Ordering::Acquire) {
                 if !state.paused.load(Ordering::Acquire) && !state.dead.load(Ordering::Acquire) {
@@ -221,6 +222,44 @@ fn open(host: &CpalHost) -> (aethergate::Stream, Arc<AtomicU64>) {
 }
 
 /// Every check a backend must pass, and again on a device that cannot pause.
+/// How long after its call the simulated device's first frame is heard.
+const LEAD: Duration = Duration::from_millis(25);
+
+/// cpal's own distance from the call to the sound, laid on the clock all streams share.
+/// (`--cfg mutant_cpal_device_time_is_the_call` and `--cfg mutant_cpal_device_time_sign` fail this.)
+#[test]
+fn a_calls_first_frame_is_placed_where_cpal_says_it_is_heard() {
+    /// The longest distance seen from inside a call to its frame, in nanoseconds: a late thread only shortens it.
+    struct Ahead(Arc<AtomicU64>, Arc<AtomicU64>);
+    impl Process for Ahead {
+        fn prepare(&mut self, _: &Granted) {}
+        fn process(&mut self, io: &mut Io<'_>) {
+            let at = io.time.device_ns.unwrap_or(0);
+            self.0
+                .fetch_max(at.saturating_sub(aethergate::now_ns()), Ordering::SeqCst);
+            self.1.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let (host, _state) = sim();
+    let (ahead, calls) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let process = Ahead(ahead.clone(), calls.clone());
+    let s = host
+        .open(&OpenRequest::new(Direction::Output), Box::new(process))
+        .unwrap();
+    assert!(s.granted().device_time);
+    let end = Instant::now() + Duration::from_secs(10);
+    while calls.load(Ordering::SeqCst) < 10 {
+        assert!(Instant::now() < end, "never called ten times");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    s.close();
+    let ahead = Duration::from_nanos(ahead.load(Ordering::SeqCst));
+    assert!(
+        ahead <= LEAD && ahead > LEAD - Duration::from_millis(5),
+        "{ahead:?}"
+    );
+}
+
 #[test]
 fn the_simulated_device_keeps_the_contract() {
     for cannot_pause in [false, true] {
