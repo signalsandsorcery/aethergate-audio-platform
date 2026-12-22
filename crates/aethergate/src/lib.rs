@@ -15,8 +15,8 @@
 //!   another session, a suspend), modelled before the surface freezes.
 //! - [`OnChange::Recreate`]: opt in, and a broken grant on a device that can still be reached (a new rate, a lost
 //!   default device) opens the stream again behind the same [`Stream`] and [`Process`]
-//!   ([`runner::recreate_or_break`], [`Event::Regranted`], [`Stream::grant`]). [`OnChange::Stop`], the default,
-//!   ends the stream as before.
+//!   ([`runner::recreate_or_break`], [`Event::Regranted`], [`Stream::grant`]). Such a stream on the system default
+//!   also follows it when it moves. [`OnChange::Stop`], the default, ends the stream as before.
 //!
 //! No OS code and no unsafe code: the OS backends are their own crates (the default is one over cpal; a native
 //! CoreAudio one stays an option on macOS), each implementing [`Host`].

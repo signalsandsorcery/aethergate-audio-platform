@@ -19,7 +19,8 @@
 //!   every backend runs when a grant breaks on a device it can still reach. Stop the old calls, open again with the
 //!   same request, `prepare` the same `Process` with the new grant, post [`Event::Regranted`], start again; the first
 //!   call carries `CLOCK_RESET | DISCONTINUITY`. Anything that fails ends the stream as a broken grant does, with
-//!   the original event. A backend supplies only the device steps ([`Reopen`]).
+//!   the original event. A backend supplies only the device steps ([`Reopen`]). The same sequence moves a stream
+//!   opened on the system default when that default moves ([`Reopen::standing`]).
 //! - A hold ([`crate::AfterLoss::Hold`]): after a lost default device, silence and no `process` call until the app
 //!   calls [`crate::Stream::release_hold`].
 //!
@@ -298,6 +299,7 @@ impl Runner {
             counters: self.counters.clone(),
             recreating: Arc::new(AtomicBool::new(false)),
             deferred: Arc::new(Mutex::new(None)),
+            current: self.current.clone(),
         }
     }
 
@@ -325,6 +327,8 @@ pub struct RunnerControl {
     recreating: Arc<AtomicBool>,
     /// The latest change that arrived during a recreate (latest wins).
     deferred: Arc<Mutex<Option<Event>>>,
+    /// The stream's grant now (the device a moved default is measured against).
+    current: Arc<Mutex<Granted>>,
 }
 
 impl RunnerControl {
@@ -334,7 +338,7 @@ impl RunnerControl {
         if !self.recreating.load(Ordering::Acquire) {
             return false;
         }
-        *self.deferred.lock().unwrap_or_else(PoisonError::into_inner) = Some(event);
+        self.keep(event);
         true
     }
 
@@ -343,6 +347,27 @@ impl RunnerControl {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
+    }
+
+    /// Keep `event` for the running recreate. The latest wins, except that a default move replaces nothing: any
+    /// kept change already opens the device again, and an open follows the default.
+    fn keep(&self, event: Event) {
+        let mut kept = self.deferred.lock().unwrap_or_else(PoisonError::into_inner);
+        // `--cfg mutant_default_move_replaces_kept` lets it replace a kept change: the kept-rate test fails.
+        let replaces = !matches!(event, Event::DefaultChanged { .. })
+            || cfg!(mutant_default_move_replaces_kept);
+        if kept.is_none() || replaces {
+            *kept = Some(event);
+        }
+    }
+
+    /// The device the stream runs on now.
+    fn device(&self) -> crate::DeviceId {
+        self.current
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .device
+            .clone()
     }
 
     /// Post `event` without blocking and without stopping the stream.
@@ -406,19 +431,55 @@ pub trait Reopen {
     /// Keep the runner of an ended stream (its calls are silence) until the stream closes, where its `Process` is
     /// dropped.
     fn park(&mut self, runner: Runner);
+    /// Where the device this stream has open (the one [`Reopen::open`] opened last, started or not) stands now.
+    /// Asked when the system default moved; the answer decides whether the stream moves, and how. Read it from the
+    /// OS at the call, never from a notice received earlier: the notices of one unplugged device arrive in no fixed
+    /// order.
+    fn standing(&mut self) -> Standing;
+}
+
+/// [`Reopen::standing`]: a stream's device, against the system default for the stream's direction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Standing {
+    /// It is the default: the stream already follows it. Also the answer where the OS moves the stream itself.
+    Default,
+    /// It is still there and is no longer the default.
+    Other,
+    /// It went away.
+    Gone,
 }
 
 /// The most opens one recreate makes when newer changes keep arriving; past it the stream ends with the original
 /// event.
 pub const MAX_RECREATE_OPENS: u32 = 3;
 
+#[derive(Debug, PartialEq, Eq)]
 enum Plan {
     Break,
-    Recreate { hold: bool },
+    Recreate {
+        hold: bool,
+    },
+    /// The event is not about this stream: nothing stops and nothing is posted.
+    Leave,
 }
 
-/// Break or recreate: [`crate::OnChange`]'s rule, in one place.
+/// Break, recreate or leave: [`crate::OnChange`]'s rule, in one place.
 fn plan(req: &OpenRequest, event: &Event) -> Plan {
+    if let Event::DefaultChanged { direction } = event {
+        // A stream set to the system default follows it; a stream on a chosen device stays there. The old device
+        // is still reachable, so the move alone never ends a stream and never holds one ([`ask`] reads the case
+        // where it is not). Each `--cfg mutant_default_move_*` below fails the runner's default-move test.
+        let follows = matches!(req.on_change, OnChange::Recreate { .. })
+            && (req.device == DeviceChoice::Default || cfg!(mutant_default_move_by_id))
+            && (*direction == req.direction || cfg!(mutant_default_move_any_direction));
+        return match follows {
+            true => Plan::Recreate {
+                hold: cfg!(mutant_default_move_holds),
+            },
+            false if cfg!(mutant_default_move_breaks) => Plan::Break,
+            false => Plan::Leave,
+        };
+    }
     let after = match req.on_change {
         OnChange::Recreate { after_lost_default } => after_lost_default,
         // `--cfg mutant_recreate_under_stop` recreates a `Stop` stream: the Stop test fails.
@@ -439,23 +500,75 @@ fn plan(req: &OpenRequest, event: &Event) -> Plan {
     }
 }
 
-/// A grant broke on `control`'s stream (opened with `req`) with `event`: end the stream, or recreate it behind the
-/// same [`crate::Stream`] and `Process`, as `req.on_change` says. Called from a backend's notifier, error or control
-/// thread, never its callback. Blocks while it recreates (it stops and opens a device).
+/// What a change asks of a stream, once the device has been asked where it stands.
+enum Ask {
+    /// Nothing: the stream is not touched and nothing is posted.
+    Nothing,
+    /// The stream ends with this event.
+    End(Event),
+    /// The stream is opened again, then held or not; `cause` is what [`Event::Regranted`] reports.
+    Reopen { hold: bool, cause: Event },
+}
+
+/// What `event` asks of the stream opened with `req`, running on the device `on` that `r` has open: [`plan`]'s
+/// rule, with a default move measured against the device ([`Reopen::standing`]):
+/// - the device is the default: nothing (the second notice of one move; Windows posts one per role);
+/// - the device is still there: the stream moves to the new default and plays on, whatever `after_lost_default`
+///   says;
+/// - the device went away: its loss moved the default and this notice came first, so it is read as
+///   [`Event::Lost`] and `after_lost_default` decides. Taking headphones off must not start the speaker,
+///   whichever notice the OS posts first.
+fn ask<R: Reopen + ?Sized>(
+    r: &mut R,
+    req: &OpenRequest,
+    event: Event,
+    on: &crate::DeviceId,
+) -> Ask {
+    let event = match plan(req, &event) {
+        Plan::Break => return Ask::End(event),
+        Plan::Leave => return Ask::Nothing,
+        Plan::Recreate { hold } if !matches!(event, Event::DefaultChanged { .. }) => {
+            return Ask::Reopen { hold, cause: event };
+        }
+        Plan::Recreate { hold } => match r.standing() {
+            // `--cfg mutant_default_move_twice` moves again for every notice: the two-notice test fails.
+            Standing::Default if !cfg!(mutant_default_move_twice) => return Ask::Nothing,
+            // `--cfg mutant_default_move_before_loss_plays` plays on: the notice-before-loss test fails.
+            Standing::Gone if !cfg!(mutant_default_move_before_loss_plays) => {
+                Event::Lost(on.clone())
+            }
+            _ => return Ask::Reopen { hold, cause: event },
+        },
+    };
+    match plan(req, &event) {
+        Plan::Recreate { hold } => Ask::Reopen { hold, cause: event },
+        _ => Ask::End(event),
+    }
+}
+
+/// A grant broke on `control`'s stream (opened with `req`) with `event`, or the system default moved: end the
+/// stream, recreate it behind the same [`crate::Stream`] and `Process`, or leave it, as `req.on_change` says. Called
+/// from a backend's notifier, error or control thread, never its callback. Blocks while it recreates (it stops and
+/// opens a device).
+///
+/// A backend reports [`Event::DefaultChanged`] here for each of its streams when the OS says the default moved, and
+/// [`Event::Lost`] only for the device a stream has open. The host's watch posts the move to the app as before; a
+/// stream posts only what happened to it.
 ///
 /// The sequence, the same for every backend:
 /// 1. A `Stop` stream, or an event `Recreate` does not cover, breaks the grant ([`RunnerControl::break_grant`]),
-///    as before.
-/// 2. A change that arrives while a recreate runs is kept (the latest wins) for the running recreate, and this call
-///    returns.
+///    as before. A default move breaks nothing: a stream that does not follow it (`Stop`, a device chosen by id,
+///    the other direction) is left alone, and so is a stream already on the new default.
+/// 2. A change that arrives while a recreate runs is kept (the latest wins; a default move replaces nothing kept)
+///    for the running recreate, and this call returns.
 /// 3. Stop the old calls ([`Reopen::stop`]); open again with the same request ([`Reopen::open`]). If a newer change
 ///    arrived meanwhile, discard that open and open again for the latest state, at most [`MAX_RECREATE_OPENS`] opens
 ///    (each discard counted, `recreates_coalesced`). A newer change `Recreate` does not cover ends the stream with
-///    that change.
+///    that change. A default move the open already followed discards nothing.
 /// 4. [`Runner::regrant`] (`prepare` with the new grant, `generation` one more). A refused open, too many opens or a
 ///    `prepare` that panics ends the stream with the original event: never a silent downgrade.
 /// 5. After a lost default device under [`AfterLoss::Hold`], hold the stream (no `process` call until the app
-///    releases it).
+///    releases it). A default that moved while the old device is still there never holds.
 /// 6. Post [`Event::Regranted`] (not awaited), then start the calls.
 /// 7. A change that arrived after the last look runs this again, by the same rule.
 pub fn recreate_or_break<R: Reopen + ?Sized>(
@@ -464,25 +577,35 @@ pub fn recreate_or_break<R: Reopen + ?Sized>(
     req: &OpenRequest,
     event: Event,
 ) {
-    let Plan::Recreate { hold } = plan(req, &event) else {
-        control.break_grant(event);
-        return;
-    };
+    match plan(req, &event) {
+        Plan::Break => return control.break_grant(event),
+        Plan::Leave => return,
+        Plan::Recreate { .. } => {}
+    }
     if control.recreating.swap(true, Ordering::AcqRel) {
-        *control
-            .deferred
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(event);
+        control.keep(event);
         return;
     }
     let mut r = reopen.lock().unwrap_or_else(PoisonError::into_inner);
+    let (mut hold, original) = match ask(&mut *r, req, event, &control.device()) {
+        Ask::Reopen { hold, cause } => (hold, cause),
+        // Before anything is stopped: the device keeps its calls.
+        Ask::Nothing => {
+            drop(r);
+            return settle(control, reopen, req);
+        }
+        Ask::End(event) => {
+            control.break_grant(event);
+            control.take_deferred();
+            control.recreating.store(false, Ordering::Release);
+            return;
+        }
+    };
     let Some(mut runner) = r.stop() else {
         control.recreating.store(false, Ordering::Release);
         return;
     };
-    let original = event;
     let mut cause = original.clone();
-    let mut hold = hold;
     let mut opens = 0;
     let mut granted = loop {
         opens += 1;
@@ -492,18 +615,28 @@ pub fn recreate_or_break<R: Reopen + ?Sized>(
         let Some(newer) = control.take_deferred() else {
             break granted;
         };
+        let (h, newer) = match ask(&mut *r, req, newer, &granted.device) {
+            // The open just made already stands where the newer notice points.
+            Ask::Nothing => break granted,
+            Ask::End(newer) => {
+                r.discard();
+                Counters::bump(&control.counters.recreates_coalesced);
+                let event = if opens >= MAX_RECREATE_OPENS {
+                    original
+                } else {
+                    newer
+                };
+                return end(control, &mut *r, runner, event);
+            }
+            Ask::Reopen { hold, cause } => (hold, cause),
+        };
         r.discard();
         Counters::bump(&control.counters.recreates_coalesced);
         if opens >= MAX_RECREATE_OPENS {
             return end(control, &mut *r, runner, original);
         }
-        match plan(req, &newer) {
-            Plan::Break => return end(control, &mut *r, runner, newer),
-            Plan::Recreate { hold: h } => {
-                hold |= h;
-                cause = newer;
-            }
-        }
+        hold |= h;
+        cause = newer;
     };
     granted.generation = runner.generation().wrapping_add(1);
     if !runner.regrant(&granted) {
@@ -520,6 +653,11 @@ pub fn recreate_or_break<R: Reopen + ?Sized>(
     });
     r.start(runner);
     drop(r);
+    settle(control, reopen, req);
+}
+
+/// The recreate is over (or there was nothing to do): a change that arrived after the last look runs the rule again.
+fn settle<R: Reopen + ?Sized>(control: &RunnerControl, reopen: &Mutex<R>, req: &OpenRequest) {
     control.recreating.store(false, Ordering::Release);
     if let Some(late) = control.take_deferred() {
         recreate_or_break(control, reopen, req, late);
@@ -710,5 +848,30 @@ mod tests {
         r.run(480, &mut out, &[], t(1_020_000_000)); // 20 ms: not late
         r.run(480, &mut out, &[], t(1_040_000_001)); // just over 20 ms: late
         assert_eq!(r.counters().late.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_default_move_is_followed_only_on_the_default_under_recreate_in_its_own_direction() {
+        // Each of `--cfg mutant_default_move_holds`, `mutant_default_move_any_direction`,
+        // `mutant_default_move_by_id` and `mutant_default_move_breaks` fails one line here.
+        let moved = Event::DefaultChanged {
+            direction: Direction::Output,
+        };
+        let mut follows = OpenRequest::new(Direction::Output);
+        follows.on_change = OnChange::recreate();
+        assert_eq!(
+            plan(&follows, &moved),
+            Plan::Recreate { hold: false },
+            "it moves and plays on, also under AfterLoss::Hold"
+        );
+        let other = Event::DefaultChanged {
+            direction: Direction::Input,
+        };
+        assert_eq!(plan(&follows, &other), Plan::Leave, "the input's default");
+        let mut by_id = follows.clone();
+        by_id.device = DeviceChoice::Id(DeviceId("t".into()));
+        assert_eq!(plan(&by_id, &moved), Plan::Leave, "a chosen device stays");
+        let stop = OpenRequest::new(Direction::Output);
+        assert_eq!(plan(&stop, &moved), Plan::Leave, "a move ends no stream");
     }
 }

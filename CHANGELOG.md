@@ -12,6 +12,13 @@
   for the latest state, at most `runner::MAX_RECREATE_OPENS` opens. The sequence is `runner::recreate_or_break`, the same
   for every backend, over its `runner::Reopen` steps; counters `regrants` and `recreates_coalesced`. The fake host
   recreates; the OS backends are wired one by one.
+- A `Recreate` stream opened on `DeviceChoice::Default` follows the system default when it moves while the old device
+  is still there: it is opened on the new default and plays on, never held. A stream on a device chosen by id, a
+  stream of the other direction and every `Stop` stream are not touched. A backend reports `Event::DefaultChanged` to
+  `runner::recreate_or_break` and answers `runner::Reopen::standing` (`runner::Standing`: the stream's device is the
+  default, is still there, or went away). Several notices of one move make one recreate. A notice that arrives before
+  the loss of the device that caused it is read as that loss, so `AfterLoss::Hold` holds whichever notice the OS posts
+  first.
 - `DeviceInfo::default_for`: the directions a device is the host's default for (CoreAudio and the fake host), so a
   duplex device that is the default output beside another default input is told apart without opening anything.
 - `DeviceSettings::shared_cycle` and `DeviceSettings::server_mediated`, read without opening (CoreAudio and WASAPI), so

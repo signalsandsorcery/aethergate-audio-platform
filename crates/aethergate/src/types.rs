@@ -180,6 +180,11 @@ pub enum OnChange {
     /// as `after_lost_default` says). A lost device chosen by id, a new grant the request refuses (a `Require` the new
     /// device cannot meet, a rate `Configure::ReadOnly` cannot set) or a `prepare` that panics ends the stream as
     /// [`OnChange::Stop`] does, with the original event: never a silent downgrade.
+    ///
+    /// A stream opened on [`DeviceChoice::Default`] also follows the system default when it moves while the old
+    /// device is still there (headphones plugged in, a choice in the system's sound settings): it is opened on the
+    /// new default and plays on, never held. A stream on a device chosen by id stays on it, and so does every
+    /// [`OnChange::Stop`] stream.
     Recreate {
         /// What follows a lost default device.
         after_lost_default: AfterLoss,
@@ -598,7 +603,8 @@ pub enum Event {
         id: DeviceId,
         /// The new grant (its `generation` is one more than the last).
         granted: Box<Granted>,
-        /// The event that broke the old grant (a [`Event::Changed`], [`Event::Lost`] or [`Event::ResetRequest`]).
+        /// The event that broke the old grant (a [`Event::Changed`], [`Event::Lost`] or [`Event::ResetRequest`]), or
+        /// the [`Event::DefaultChanged`] the stream followed.
         cause: Box<Event>,
     },
 }

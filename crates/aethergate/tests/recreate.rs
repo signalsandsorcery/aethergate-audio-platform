@@ -1,12 +1,14 @@
 //! A stream opened with `OnChange::Recreate`, on the fake host (every OS): a broken grant on a device that can still
 //! be reached opens the stream again behind the same `Stream` and `Process`, through the runner's one sequence
-//! (`runner::recreate_or_break`). `OnChange::Stop` keeps the break, bit for bit.
+//! (`runner::recreate_or_break`). `OnChange::Stop` keeps the break, bit for bit. A moved system default moves a
+//! `Recreate` stream that was opened on the default, and no other.
 
 use std::sync::{Arc, Mutex};
 
 use aethergate::{
     AfterLoss, CLOCK_RESET, Change, Configure, DISCONTINUITY, DeviceChoice, DeviceId, Direction,
-    Event, EventSink, FakeHost, Granted, Host, Io, OnChange, OpenRequest, Process, Script, Want,
+    Event, EventSink, FakeDriver, FakeHost, Granted, Host, Io, OnChange, OpenRequest, Process,
+    Script, Stream, Want,
 };
 
 /// What the process saw, in order: each `prepare` (rate, channels, generation) and each call (frames, flags).
@@ -333,4 +335,221 @@ fn input_and_output_on_one_device_are_regranted_each_on_its_own() {
             Some(&Seen::Call(256, CLOCK_RESET | DISCONTINUITY))
         );
     }
+}
+
+fn speaker() -> DeviceId {
+    DeviceId("fake-speaker".into())
+}
+
+fn moved() -> Event {
+    Event::DefaultChanged {
+        direction: Direction::Output,
+    }
+}
+
+#[test]
+fn a_moved_default_moves_the_stream_that_follows_it_and_plays_on() {
+    // Headphones plugged in: the old device is still there. `--cfg mutant_default_move_holds` fails the runner's
+    // own test of this rule; here the whole sequence runs.
+    let host = FakeHost::new(Script::default().with_second_output());
+    let (_w, rx) = watched(&host);
+    let (p, log) = rec(None);
+    // `recreate()` holds after a lost default device. Nothing is lost here.
+    let (s, mut d) = host.open_manual(&req(OnChange::recreate()), p).unwrap();
+    d.tick(256, &[]);
+    d.move_default(&speaker());
+
+    assert!(!s.is_stopped());
+    assert_eq!(s.ended_by(), None);
+    assert!(!s.is_held(), "nothing was lost, so nothing is held");
+    let g = s.grant();
+    assert_eq!((g.device.0.as_str(), g.generation), ("fake-speaker", 1));
+    match rx.try_recv() {
+        Ok(Event::Regranted { id, cause, .. }) => {
+            assert_eq!(id, speaker());
+            assert_eq!(*cause, moved());
+        }
+        other => panic!("expected Regranted, got {other:?}"),
+    }
+    assert!(
+        d.tick(256, &[]).iter().all(|x| *x == 1.0),
+        "the same process plays on, on the new default"
+    );
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            Seen::Prepare(48_000, 2, 0),
+            Seen::Call(256, 0),
+            Seen::Prepare(48_000, 2, 1),
+            Seen::Call(256, CLOCK_RESET | DISCONTINUITY),
+        ],
+        "the clock rule of every recreate"
+    );
+    let c = s.counters().read();
+    assert_eq!((c.regrants, c.late, c.recreates_coalesced), (1, 0, 0));
+}
+
+#[test]
+fn two_default_notices_inside_one_block_make_one_recreate() {
+    // `--cfg mutant_default_move_twice` fails this.
+    let host = FakeHost::new(Script::default().with_second_output());
+    let (_w, rx) = watched(&host);
+    let (p, log) = rec(None);
+    let (s, mut d) = host.open_manual(&req(OnChange::recreate()), p).unwrap();
+    d.tick(256, &[]);
+    // Three notices of one move and no call between them: the first, one while the device opens, one after the
+    // stream started again.
+    d.default_notice_during_next_open(Direction::Output);
+    d.move_default(&speaker());
+    d.default_notice(Direction::Output);
+
+    let g = s.grant();
+    assert_eq!((g.device.0.as_str(), g.generation), ("fake-speaker", 1));
+    let c = s.counters().read();
+    assert_eq!(
+        (c.regrants, c.recreates_coalesced),
+        (1, 0),
+        "one open and one regrant"
+    );
+    assert!(matches!(rx.try_recv(), Ok(Event::Regranted { .. })));
+    assert!(rx.try_recv().is_err(), "one Regranted for three notices");
+    assert_eq!(
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|x| matches!(x, Seen::Prepare(..)))
+            .count(),
+        2
+    );
+    assert!(d.tick(256, &[]).iter().all(|x| *x == 1.0));
+}
+
+/// The stream runs on "fake-out" as it was opened, and plays.
+fn untouched(s: &Stream, d: &mut FakeDriver, why: &str) {
+    assert!(!s.is_stopped(), "{why}");
+    assert_eq!(s.ended_by(), None, "{why}");
+    let g = s.grant();
+    assert_eq!(
+        (g.device.0.as_str(), g.generation),
+        ("fake-out", 0),
+        "{why}"
+    );
+    assert_eq!(s.counters().read().regrants, 0, "{why}");
+    assert!(d.tick(256, &[]).iter().all(|x| *x == 1.0), "{why}");
+}
+
+#[test]
+fn a_default_move_touches_no_stream_that_does_not_follow_it() {
+    let host = FakeHost::new(Script::default().with_second_output());
+    let (_w, rx) = watched(&host);
+
+    let (p, _log) = rec(None);
+    let mut by_id = req(OnChange::recreate());
+    by_id.device = DeviceChoice::Id(out());
+    let (s, mut d) = host.open_manual(&by_id, p).unwrap();
+    d.move_default(&speaker());
+    untouched(&s, &mut d, "a device chosen by id stays on it");
+
+    let (p, _log) = rec(None);
+    let (s, mut d) = host.open_manual(&req(OnChange::Stop), p).unwrap();
+    d.move_default(&speaker());
+    untouched(&s, &mut d, "a move does not end a Stop stream");
+
+    let (p, _log) = rec(None);
+    let (s, mut d) = host.open_manual(&req(OnChange::recreate()), p).unwrap();
+    d.default_notice(Direction::Input);
+    untouched(&s, &mut d, "an output stream ignores the input's default");
+
+    assert!(
+        rx.try_recv().is_err(),
+        "a stream that is not touched posts nothing"
+    );
+}
+
+#[test]
+fn a_rate_change_on_the_new_default_is_reported_not_swallowed() {
+    // `--cfg mutant_default_move_replaces_kept` fails this.
+    let host = FakeHost::new(Script::default().with_second_output());
+    let (_w, rx) = watched(&host);
+    let (p, _log) = rec(None);
+    let (s, mut d) = host.open_manual(&req(OnChange::recreate()), p).unwrap();
+    d.tick(256, &[]);
+    // While the stream opens on the new default, that device changes its rate, and then one more notice of the
+    // move arrives. The later notice must not take the rate change's place.
+    d.change_during_next_open(Change::Rate(44_100));
+    d.default_notice_during_next_open(Direction::Output);
+    d.move_default(&speaker());
+
+    let g = s.grant();
+    assert_eq!(
+        (g.device.0.as_str(), g.rate, g.generation),
+        ("fake-speaker", 44_100, 1)
+    );
+    assert_eq!(s.counters().read().recreates_coalesced, 1);
+    match rx.try_recv() {
+        Ok(Event::Regranted { id, granted, cause }) => {
+            assert_eq!(id, speaker());
+            assert_eq!(granted.rate, 44_100);
+            assert_eq!(
+                *cause,
+                Event::Changed {
+                    id: speaker(),
+                    what: Change::Rate(44_100)
+                }
+            );
+        }
+        other => panic!("expected Regranted, got {other:?}"),
+    }
+    assert!(rx.try_recv().is_err());
+
+    // Afterwards the new default is a device like any other.
+    d.change_rate(48_000);
+    let g = s.grant();
+    assert_eq!((g.rate, g.generation), (48_000, 2));
+    match rx.try_recv() {
+        Ok(Event::Regranted { cause, .. }) => assert_eq!(
+            *cause,
+            Event::Changed {
+                id: speaker(),
+                what: Change::Rate(48_000)
+            }
+        ),
+        other => panic!("expected Regranted, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_default_notice_ahead_of_its_loss_is_the_loss() {
+    // Headphones pulled out, and the OS says "the default moved" before "the device is lost".
+    // `--cfg mutant_default_move_before_loss_plays` fails this.
+    let host = FakeHost::new(Script::default().with_second_output());
+    let (_w, rx) = watched(&host);
+    let (p, _log) = rec(None);
+    let (s, mut d) = host.open_manual(&req(OnChange::recreate()), p).unwrap();
+    d.tick(256, &[]);
+    d.lose_default_notice_first();
+
+    assert!(!s.is_stopped());
+    assert!(s.is_held(), "the speaker does not start");
+    let g = s.grant();
+    assert_eq!((g.device.0.as_str(), g.generation), ("fake-speaker", 1));
+    match rx.try_recv() {
+        Ok(Event::Regranted { id, cause, .. }) => {
+            assert_eq!(id, speaker());
+            assert_eq!(*cause, Event::Lost(out()), "reported as the loss it is");
+        }
+        other => panic!("expected Regranted, got {other:?}"),
+    }
+    assert!(rx.try_recv().is_err(), "one recreate for the two notices");
+    assert!(d.tick(256, &[]).iter().all(|x| *x == 0.0));
+    assert_eq!(s.counters().read().regrants, 1);
+
+    // The same order on a device chosen by id: the move is not followed and the loss ends the stream, as before.
+    let (p, _log) = rec(None);
+    let mut by_id = req(OnChange::recreate());
+    by_id.device = DeviceChoice::Id(out());
+    let (s, mut d) = host.open_manual(&by_id, p).unwrap();
+    d.lose_default_notice_first();
+    assert!(s.is_stopped());
+    assert_eq!(s.ended_by(), Some(Event::Lost(out())));
 }

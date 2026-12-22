@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::runner::{Reopen, Runner, RunnerControl, recreate_or_break};
+use crate::runner::{Reopen, Runner, RunnerControl, Standing, recreate_or_break};
 use crate::{
     Change, Configure, DeviceChoice, DeviceId, DeviceInfo, DeviceSettings, Direction, Event,
     EventSink, Granted, Host, HostError, Interruption, IoTime, LatencyReport, Mode, OpenError,
@@ -274,7 +274,9 @@ impl FakeHost {
                     shared,
                     control: control.clone(),
                     script: self.script.clone(),
+                    on: granted.device.clone(),
                     during_next_open: None,
+                    notice_during_next_open: None,
                 }),
                 req: req.clone(),
                 control,
@@ -377,8 +379,8 @@ impl Host for FakeHost {
 }
 
 /// The test's handle on a manually driven fake stream. A stream opened with [`crate::OnChange::Recreate`] is
-/// recreated by [`FakeDriver::change_rate`], [`FakeDriver::lose`] and [`FakeDriver::request_reset`] through the
-/// runner's one sequence ([`recreate_or_break`]), on the test's thread.
+/// recreated by [`FakeDriver::change_rate`], [`FakeDriver::lose`], [`FakeDriver::request_reset`] and
+/// [`FakeDriver::move_default`] through the runner's one sequence ([`recreate_or_break`]), on the test's thread.
 #[derive(Debug)]
 pub struct FakeDriver {
     shared: Arc<Mutex<Option<Runner>>>,
@@ -399,8 +401,12 @@ struct FakeDevice {
     shared: Arc<Mutex<Option<Runner>>>,
     control: RunnerControl,
     script: Script,
+    /// The device it has open.
+    on: DeviceId,
     /// A change that arrives while the next open runs (a test of coalescing).
     during_next_open: Option<Change>,
+    /// A notice that arrives while the next open runs, after `during_next_open`'s.
+    notice_during_next_open: Option<Event>,
 }
 
 impl FakeDevice {
@@ -439,6 +445,12 @@ impl Reopen for FakeDevice {
                 .map_or_else(|_| DeviceId("fake-out".into()), |g| g.device.clone());
             self.control.defer(Event::Changed { id, what });
         }
+        if let Some(notice) = self.notice_during_next_open.take() {
+            self.control.defer(notice);
+        }
+        if let Ok(g) = &granted {
+            self.on = g.device.clone();
+        }
         granted
     }
 
@@ -450,6 +462,14 @@ impl Reopen for FakeDevice {
 
     fn park(&mut self, runner: Runner) {
         *self.shared.lock().unwrap() = Some(runner);
+    }
+
+    fn standing(&mut self) -> Standing {
+        match self.script.devices.iter().find(|d| d.id == self.on) {
+            None => Standing::Gone,
+            Some(d) if d.is_default => Standing::Default,
+            Some(_) => Standing::Other,
+        }
     }
 }
 
@@ -518,21 +538,77 @@ impl FakeDriver {
     /// posted). Under `Recreate` on the default device: the next output or input of the script becomes the default
     /// and the stream is opened on it.
     pub fn lose(&mut self) {
-        let id = self.device_id();
-        {
-            let mut d = self.device.lock().unwrap();
-            let dir = self.req.direction;
-            d.script.devices.retain(|x| x.id != id);
-            if let Some(next) = d
-                .script
-                .devices
-                .iter_mut()
-                .find(|x| x.directions.contains(&dir))
-            {
-                next.is_default = true;
-            }
-        }
+        let id = self.unplug();
         self.report(Event::Lost(id));
+    }
+
+    /// The device went away and the OS says "the default moved" before it says "the device is lost" (the order is
+    /// not fixed on any OS). The stream must end up exactly as after [`FakeDriver::lose`].
+    pub fn lose_default_notice_first(&mut self) {
+        let id = self.unplug();
+        self.default_notice(self.req.direction);
+        // A backend reports a loss only for the device its stream has open; the stream has moved by now.
+        if self.device_id() == id {
+            self.report(Event::Lost(id));
+        }
+    }
+
+    /// The stream's device leaves the script and the next device of its direction becomes the default.
+    fn unplug(&mut self) -> DeviceId {
+        let id = self.device_id();
+        let mut d = self.device.lock().unwrap();
+        let dir = self.req.direction;
+        d.script.devices.retain(|x| x.id != id);
+        if let Some(next) = d
+            .script
+            .devices
+            .iter_mut()
+            .find(|x| x.directions.contains(&dir))
+        {
+            next.is_default = true;
+            next.default_for = vec![dir];
+        }
+        id
+    }
+
+    /// The system default for `to`'s directions moves to `to` while every device stays (headphones plugged in, a
+    /// choice in the system's sound settings), and the OS says so once. Under [`crate::OnChange::Recreate`] a
+    /// stream opened on [`DeviceChoice::Default`] in that direction is opened on `to` and plays on; any other
+    /// stream is not touched.
+    pub fn move_default(&mut self, to: &DeviceId) {
+        let directions = {
+            let mut d = self.device.lock().unwrap();
+            let Some(target) = d.script.devices.iter().find(|x| &x.id == to) else {
+                return;
+            };
+            let directions = target.directions.clone();
+            for x in &mut d.script.devices {
+                if x.directions.iter().any(|dir| directions.contains(dir)) {
+                    x.is_default = &x.id == to;
+                    x.default_for = if x.is_default {
+                        directions.clone()
+                    } else {
+                        Vec::new()
+                    };
+                }
+            }
+            directions
+        };
+        for direction in directions {
+            self.default_notice(direction);
+        }
+    }
+
+    /// The OS says the default for `direction` moved, and nothing in the script changes: a notice for the other
+    /// direction, or one more notice of a move already made (Windows posts one per role).
+    pub fn default_notice(&mut self, direction: Direction) {
+        self.report(Event::DefaultChanged { direction });
+    }
+
+    /// One more notice of a default move will arrive while the next recreate opens the device.
+    pub fn default_notice_during_next_open(&mut self, direction: Direction) {
+        self.device.lock().unwrap().notice_during_next_open =
+            Some(Event::DefaultChanged { direction });
     }
 
     /// The driver asks for a reset (ASIO's reset request). Under `Stop` the grant broke (silence, stopped,
