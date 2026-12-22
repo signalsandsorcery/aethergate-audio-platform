@@ -272,11 +272,12 @@ impl Runner {
                 catch_unwind(AssertUnwindSafe(|| process.process(&mut io))).is_ok()
             };
             if !ok {
-                Counters::bump(&self.counters.panics);
-                output[o0..out_len].fill(0.0);
+                // Poisoned before it is counted, so whoever sees the count sees the poison too.
                 if !cfg!(mutant_runner_no_poison) {
                     self.poisoned.store(true, Ordering::Release);
                 }
+                output[o0..out_len].fill(0.0);
+                Counters::bump(&self.counters.panics);
                 return;
             }
             done += n;
