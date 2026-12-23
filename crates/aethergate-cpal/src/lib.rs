@@ -1678,6 +1678,8 @@ mod tests {
     /// A recording at 48 kHz in calls of 480 frames (10 ms): `start_ms` is when each call's first frame was captured.
     fn recorded(calls: &[(u64, usize, Between)]) -> Vec<(IoTime, usize)> {
         let takes = Takes(Arc::new(Mutex::new(Vec::with_capacity(256))));
+        // macOS makes a lock's own memory at its first use, which must not be in the audio callback.
+        drop(takes.0.lock());
         let mut cb = ramp_callback(480);
         let g = Granted::new(
             DeviceId("test".into()),
