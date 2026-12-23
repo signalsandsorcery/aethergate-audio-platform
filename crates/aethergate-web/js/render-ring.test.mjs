@@ -1,4 +1,4 @@
-// Tests for render-ring.js. Run: node --test crates/aethergate-web/js/
+// Tests for render-ring.js. Run: node --test crates/aethergate-web/js/render-ring.test.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Worker } from "node:worker_threads";

@@ -24,6 +24,6 @@ fills its own ring, then the worklet fades to that ring. The old Worker keeps pl
 - **Latency.** Latency equals the ring target; 512 frames is about 11 ms at 48 kHz.
 - **In a worklet.** A worklet cannot use dynamic `import()`, so load the module with
   `audioWorklet.addModule(url)` and use `globalThis.aethergate.ring`.
-- **Tested.** `node --test crates/aethergate-web/js/` runs a real `worker_threads` test: one Worker blocks for 150 ms
+- **Tested.** `node --test crates/aethergate-web/js/render-ring.test.mjs` runs a real `worker_threads` test: one Worker blocks for 150 ms
   and the ring being heard must not run dry. Grimoire's web instrument host uses this module for Surge XT;
   it has been checked in Chrome.
