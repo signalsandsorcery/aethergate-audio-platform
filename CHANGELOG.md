@@ -5,6 +5,9 @@
 - `IoTime::device_ns`: when a call's first frame is played or was captured, on the host's clock, where the device or its
   driver says. `aethergate-cpal` hands over the driver's queue, which it dropped before; `aethergate-coreaudio` and
   `aethergate-wasapi` the device's own time. `None` elsewhere. `host_ns` and `Granted::capture_time` are unchanged.
+- `aethergate-cpal`: a recording that lost sound says how much. After an overrun the next call's `IoTime::lost_frames` is the
+  time that is missing, marked `LOST_ESTIMATED`, `device_frame` moves on by it, and `Counters::input_discontinuities` counts
+  it. Before, only `DISCONTINUITY` was set and the frame counter went on as if nothing were missing.
 - `aethergate-ios`: `Counters::starved` counts the times the device's clock went on past the frames it was given. It was
   always 0 before.
 - Fixed: a panic in `process` was counted before the stream was marked poisoned, so a reader that saw

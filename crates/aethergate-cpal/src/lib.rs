@@ -12,7 +12,9 @@
 //! - **Every later call** goes through [`aethergate::runner::Runner`] (calls split to the grant, the realtime scopes,
 //!   panic poisoning), into a scratch buffer allocated at open.
 //! - **Errors** arrive on cpal's error callback, never the realtime one: an xrun is counted in `starved` and marks the
-//!   next call's [`aethergate::DISCONTINUITY`]; a lost or invalidated device stops the stream and posts
+//!   next call's [`aethergate::DISCONTINUITY`]. On an input stream it also counts in `input_discontinuities`, and the
+//!   call says how many frames are missing ([`aethergate::IoTime::lost_frames`]), worked out from the capture times on
+//!   both sides of the gap and marked [`aethergate::LOST_ESTIMATED`]. A lost or invalidated device stops the stream and posts
 //!   [`aethergate::Event::Lost`], as any other error does on WASAPI (it ended the stream there); a refused promotion
 //!   counts in `role_lost`.
 //! - **A stream** lives on its own owner thread (a cpal stream is not `Send` everywhere); closing it drops the cpal
@@ -50,8 +52,8 @@ use std::time::{Duration, Instant};
 use aethergate::runner::{Runner, RunnerControl};
 use aethergate::{
     Change, Configure, Counters, DISCONTINUITY, DeviceChoice, DeviceId, DeviceInfo, DeviceSettings,
-    Direction, Event, EventSink, Granted, Host, HostError, IoTime, Mode, OpenError, OpenRequest,
-    Process, RoleReport, SampleFormat, Stream, ThreadClass, Transport, Want, Watch,
+    Direction, Event, EventSink, Granted, Host, HostError, IoTime, LOST_ESTIMATED, Mode, OpenError,
+    OpenRequest, Process, RoleReport, SampleFormat, Stream, ThreadClass, Transport, Want, Watch,
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SizedSample};
@@ -482,6 +484,9 @@ impl ErrorPath {
                 if !cfg!(mutant_cpal_xrun_uncounted) {
                     Counters::bump(&self.counters.starved);
                 }
+                if self.direction == Direction::Input {
+                    Counters::bump(&self.counters.input_discontinuities);
+                }
                 self.discontinuity.store(true, Ordering::Release);
             }
             cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated => {
@@ -619,6 +624,10 @@ struct Callback {
     device_frame: u64,
     /// When the current call's first frame is at the device ([`IoTime::device_ns`]).
     device_ns: Option<u64>,
+    /// When the last recorded frame ended ([`IoTime::device_ns`]'s clock); none before the first call and after a pause.
+    recorded_until: Option<u64>,
+    /// Set by a pause: the time until the next call is not a loss.
+    was_paused: Arc<AtomicBool>,
     discontinuity: Arc<AtomicBool>,
     t0: Instant,
     counters: Arc<Counters>,
@@ -708,6 +717,28 @@ impl Callback {
         )
     }
 
+    /// The frames lost before this input call of `frames` frames: none, unless an overrun came between. cpal says that
+    /// one happened, not how long it was, so the length is what lies between the two calls' capture times.
+    ///
+    /// Mutation `mutant_cpal_pause_is_loss`: the time of a pause counts.
+    fn lost(&mut self, frames: usize) -> u64 {
+        let rate = u128::from(self.rate.max(1));
+        let paused = self.was_paused.swap(false, Ordering::AcqRel);
+        let before = self
+            .recorded_until
+            .filter(|_| !paused || cfg!(mutant_cpal_pause_is_loss));
+        self.recorded_until = self
+            .device_ns
+            .map(|ns| ns + (frames as u128 * 1_000_000_000 / rate) as u64);
+        match (before, self.device_ns) {
+            (Some(end), Some(start)) if self.discontinuity.load(Ordering::Acquire) => {
+                let gap = u128::from(start.saturating_sub(end));
+                ((gap * rate + 500_000_000) / 1_000_000_000) as u64
+            }
+            _ => 0,
+        }
+    }
+
     fn output<T: SizedSample + FromSample<f32>>(&mut self, data: &mut [T]) {
         let ch = self.channels;
         let frames = data.len() / ch;
@@ -746,6 +777,8 @@ impl Callback {
     {
         let ch = self.channels;
         let frames = data.len() / ch;
+        let lost = self.lost(frames);
+        self.device_frame += lost;
         if self.prime() {
             self.device_frame += frames as u64;
             return;
@@ -755,7 +788,13 @@ impl Callback {
         let mut done = 0;
         while done < frames && cap > 0 {
             let n = (frames - done).min(cap);
-            let time = self.time(done);
+            let mut time = self.time(done);
+            if time.flags & DISCONTINUITY != 0 {
+                time.flags |= LOST_ESTIMATED;
+            }
+            if done == 0 {
+                time = time.after_losing(lost);
+            }
             for (s, d) in self.scratch[..n * ch]
                 .iter_mut()
                 .zip(&data[done * ch..(done + n) * ch])
@@ -826,7 +865,13 @@ enum Ask {
 }
 
 /// Pauses or resumes the device. On an error the stream goes on as it was.
-fn set_paused(stream: &cpal::Stream, gate: &RunnerControl, pause: bool) -> Result<(), HostError> {
+fn set_paused(
+    stream: &cpal::Stream,
+    gate: &RunnerControl,
+    was_paused: &AtomicBool,
+    pause: bool,
+) -> Result<(), HostError> {
+    was_paused.store(true, Ordering::Release);
     // The gate first: a paused stream's last calls are silent, and a resumed one's first call plays.
     gate.set_paused(pause);
     let done = if pause { stream.pause() } else { stream.play() };
@@ -1012,6 +1057,7 @@ impl Host for CpalHost {
         let calls = counters.clone();
         let mut stall = Stall::new(plan.rate, plan.period);
         let discontinuity = Arc::new(AtomicBool::new(false));
+        let was_paused = Arc::new(AtomicBool::new(false));
         let (role_tx, role_rx) = mpsc::sync_channel::<RoleReport>(1);
         let channels = usize::from(plan.channels);
         let clockless = Arc::new(AtomicBool::new(false));
@@ -1031,6 +1077,8 @@ impl Host for CpalHost {
             scratch: vec![0.0; plan.period as usize * channels * SCRATCH_PERIODS],
             device_frame: 0,
             device_ns: None,
+            recorded_until: None,
+            was_paused: was_paused.clone(),
             discontinuity: discontinuity.clone(),
             t0: Instant::now(),
             counters: counters.clone(),
@@ -1090,7 +1138,7 @@ impl Host for CpalHost {
                             let result = if pause == paused {
                                 Ok(())
                             } else {
-                                set_paused(&stream, &gate, pause)
+                                set_paused(&stream, &gate, &was_paused, pause)
                             };
                             if result.is_ok() {
                                 paused = pause;
@@ -1299,6 +1347,7 @@ mod tests {
         };
         e.on(cpal::ErrorKind::Xrun);
         assert_eq!(e.counters.read().starved, 1);
+        assert_eq!(e.counters.read().input_discontinuities, 0);
         assert!(
             e.discontinuity.load(Ordering::Acquire),
             "the next call carries DISCONTINUITY"
@@ -1311,6 +1360,12 @@ mod tests {
             "a lost device stops the stream"
         );
         assert_eq!(rx.try_recv(), Ok(Event::Lost(DeviceId("d".into()))));
+        let recording = ErrorPath {
+            direction: Direction::Input,
+            ..e
+        };
+        recording.on(cpal::ErrorKind::Xrun);
+        assert_eq!(recording.counters.read().input_discontinuities, 1);
     }
 
     /// An error with no kind of its own ends a WASAPI stream, and only there (`--cfg mutant_cpal_wasapi_error_ignored`
@@ -1396,6 +1451,8 @@ mod tests {
             scratch: vec![0.0; period as usize * 2 * SCRATCH_PERIODS],
             device_frame: 0,
             device_ns: None,
+            recorded_until: None,
+            was_paused: Arc::new(AtomicBool::new(false)),
             discontinuity: Arc::new(AtomicBool::new(false)),
             t0: Instant::now(),
             counters: Arc::new(Counters::default()),
@@ -1604,6 +1661,114 @@ mod tests {
             assert!((before..=after).contains(&call), "{direction:?}");
             let part = cb.time(480).device_ns.unwrap() - first;
             assert_eq!(part, 480 * 1_000_000_000 / u64::from(cb.rate));
+        }
+    }
+
+    /// What a recording got: per call its time and its frames.
+    #[derive(Clone)]
+    struct Takes(Arc<Mutex<Vec<(IoTime, usize)>>>);
+    impl Process for Takes {
+        fn prepare(&mut self, _: &Granted) {}
+        fn process(&mut self, io: &mut Io<'_>) {
+            // Room was made before: no allocation here.
+            self.0.lock().unwrap().push((io.time, io.frames));
+        }
+    }
+
+    /// A recording at 48 kHz in calls of 480 frames (10 ms): `start_ms` is when each call's first frame was captured.
+    fn recorded(calls: &[(u64, usize, Between)]) -> Vec<(IoTime, usize)> {
+        let takes = Takes(Arc::new(Mutex::new(Vec::with_capacity(256))));
+        let mut cb = ramp_callback(480);
+        let g = Granted::new(
+            DeviceId("test".into()),
+            Direction::Input,
+            48_000,
+            480,
+            2,
+            SampleFormat::F32,
+        );
+        cb.runner = Runner::new(Box::new(takes.clone()), &g, None);
+        for (start_ms, frames, before) in calls {
+            match before {
+                Between::Nothing => {}
+                Between::Overrun => cb.discontinuity.store(true, Ordering::Release),
+                Between::PauseAndOverrun => {
+                    cb.was_paused.store(true, Ordering::Release);
+                    cb.discontinuity.store(true, Ordering::Release);
+                }
+            }
+            cb.device_ns = Some(start_ms * 1_000_000);
+            cb.input(&vec![0.5f32; frames * 2]);
+        }
+        takes.0.lock().unwrap().clone()
+    }
+
+    enum Between {
+        Nothing,
+        Overrun,
+        PauseAndOverrun,
+    }
+    use Between::{Nothing, Overrun, PauseAndOverrun};
+
+    /// `(lost_frames, flags, device_frame)` of each call.
+    fn losses(calls: &[(u64, usize, Between)]) -> Vec<(u64, u32, u64)> {
+        let seen = recorded(calls);
+        seen.iter()
+            .map(|(t, _)| (t.lost_frames, t.flags, t.device_frame))
+            .collect()
+    }
+
+    #[test]
+    fn an_overrun_says_how_many_recorded_frames_are_missing() {
+        const GAP: u32 = DISCONTINUITY | LOST_ESTIMATED;
+        // The first call primes the thread and is not recorded.
+        let got = losses(&[
+            (0, 480, Nothing),
+            (10, 480, Nothing),
+            // 25 ms after the last frame: 1200 frames never came.
+            (45, 480, Overrun),
+            (55, 480, Nothing),
+            // The times of ordinary calls wander: without an overrun nothing is missing.
+            (68, 480, Nothing),
+            // An overrun with no time missing, and one whose time went back.
+            (78, 480, Overrun),
+            (80, 480, Overrun),
+        ]);
+        let expected = [
+            (0, 0, 480),
+            (1_200, GAP, 2_160),
+            (0, 0, 2_640),
+            (0, 0, 3_120),
+            (0, GAP, 3_600),
+            (0, GAP, 4_080),
+        ];
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn the_time_of_a_pause_is_not_lost_sound() {
+        let got = losses(&[
+            (0, 480, Nothing),
+            (10, 480, Nothing),
+            (5_000, 480, PauseAndOverrun),
+            (5_020, 480, Overrun),
+        ]);
+        let lost: Vec<u64> = got.iter().map(|g| g.0).collect();
+        assert_eq!(lost, [0, 0, 480], "only the gap after the pause");
+    }
+
+    #[test]
+    fn a_large_call_after_a_gap_tells_the_loss_once() {
+        let large = 480 * SCRATCH_PERIODS * 2 + 7;
+        let got = recorded(&[(0, 480, Nothing), (10, 480, Nothing), (30, large, Overrun)]);
+        let after = &got[1..];
+        assert_eq!(after.iter().map(|c| c.1).sum::<usize>(), large);
+        assert_eq!(after.iter().map(|c| c.0.lost_frames).sum::<u64>(), 480);
+        assert_eq!(after[0].0.lost_frames, 480);
+        for pair in got.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            let next = a.0.device_frame + a.1 as u64 + b.0.lost_frames;
+            assert_eq!(b.0.device_frame, next, "no frame is missing or repeated");
         }
     }
 
