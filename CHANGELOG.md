@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `IoTime::device_ns`: when a call's first frame is played or was captured, on the host's clock, where the device or its
+  driver says. `aethergate-cpal` hands over the driver's queue, which it dropped before; `aethergate-coreaudio` and
+  `aethergate-wasapi` the device's own time. `None` elsewhere. `host_ns` and `Granted::capture_time` are unchanged.
 - Fixed: a panic in `process` was counted before the stream was marked poisoned, so a reader that saw
   `Counters::panics` rise could still read `Stream::is_poisoned() == false` for a moment. The flag is now set and the
   rest of the block zeroed before the panic is counted.

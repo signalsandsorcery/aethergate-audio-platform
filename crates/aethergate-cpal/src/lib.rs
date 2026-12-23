@@ -55,6 +55,7 @@ use aethergate::{
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SizedSample};
+use runecraft_rt::clock;
 
 /// The period asked for when the open leaves it to the device (`Want::Any`): long enough to run without a realtime
 /// grant on a loaded machine.
@@ -616,6 +617,8 @@ struct Callback {
     primed: bool,
     scratch: Vec<f32>,
     device_frame: u64,
+    /// When the current call's first frame is at the device ([`IoTime::device_ns`]).
+    device_ns: Option<u64>,
     discontinuity: Arc<AtomicBool>,
     t0: Instant,
     counters: Arc<Counters>,
@@ -671,6 +674,23 @@ impl Callback {
         }
     }
 
+    /// Notes when the next call's first frame is at the device, from cpal's two times of the call. Their clocks differ by
+    /// system (some start with the stream), so only the distance between them is used, on the host's clock.
+    ///
+    /// Mutation `mutant_cpal_device_time_ignored`: the call's own time is taken for the device's.
+    fn at_device(&mut self, direction: Direction, away: Duration) {
+        let now = clock::ticks_to_ns(clock::host_ticks());
+        let away = if cfg!(mutant_cpal_device_time_ignored) {
+            0
+        } else {
+            u64::try_from(away.as_nanos()).unwrap_or(u64::MAX)
+        };
+        self.device_ns = Some(match direction {
+            Direction::Input => now.saturating_sub(away),
+            _ => now.saturating_add(away),
+        });
+    }
+
     fn time(&mut self, at: usize) -> IoTime {
         let flags = if self.discontinuity.swap(false, Ordering::AcqRel) {
             DISCONTINUITY
@@ -681,6 +701,10 @@ impl Callback {
             self.device_frame + at as u64,
             self.t0.elapsed().as_nanos() as u64,
             flags,
+        )
+        .at_device(
+            self.device_ns
+                .map(|ns| ns + at as u64 * 1_000_000_000 / u64::from(self.rate.max(1))),
         )
     }
 
@@ -762,13 +786,21 @@ where
     let built = match direction {
         Direction::Output => device.build_output_stream(
             *config,
-            move |data: &mut [T], _: &cpal::OutputCallbackInfo| cb.output(data),
+            move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
+                let t = info.timestamp();
+                cb.at_device(direction, t.playback.duration_since(t.callback));
+                cb.output(data);
+            },
             on_error,
             None,
         ),
         _ => device.build_input_stream(
             *config,
-            move |data: &[T], _: &cpal::InputCallbackInfo| cb.input(data),
+            move |data: &[T], info: &cpal::InputCallbackInfo| {
+                let t = info.timestamp();
+                cb.at_device(direction, t.callback.duration_since(t.capture));
+                cb.input(data);
+            },
             on_error,
             None,
         ),
@@ -998,6 +1030,7 @@ impl Host for CpalHost {
             primed: false,
             scratch: vec![0.0; plan.period as usize * channels * SCRATCH_PERIODS],
             device_frame: 0,
+            device_ns: None,
             discontinuity: discontinuity.clone(),
             t0: Instant::now(),
             counters: counters.clone(),
@@ -1362,6 +1395,7 @@ mod tests {
             primed: false,
             scratch: vec![0.0; period as usize * 2 * SCRATCH_PERIODS],
             device_frame: 0,
+            device_ns: None,
             discontinuity: Arc::new(AtomicBool::new(false)),
             t0: Instant::now(),
             counters: Arc::new(Counters::default()),
@@ -1547,6 +1581,29 @@ mod tests {
             }
             let paced = !(promoted && !demotes) || cfg!(target_os = "linux");
             assert_eq!(sleeps > 20, paced, "{case:?}: {sleeps} sleeps");
+        }
+    }
+
+    /// What was captured is behind the call, what is written now ahead of it, and each later part of a long call has its own
+    /// time.
+    #[test]
+    fn a_calls_time_at_the_device_is_the_drivers_distance_from_now() {
+        let mut cb = ramp_callback(64);
+        assert_eq!(cb.time(0).device_ns, None, "not told yet");
+        // On Linux the clock starts at its first reading, and no time is before that.
+        clock::host_ticks();
+        std::thread::sleep(Duration::from_millis(40));
+        let away = Duration::from_millis(30);
+        for (direction, sign) in [(Direction::Input, -1), (Direction::Output, 1)] {
+            let now = || clock::ticks_to_ns(clock::host_ticks()) as i64;
+            let before = now();
+            cb.at_device(direction, away);
+            let after = now();
+            let first = cb.time(0).device_ns.unwrap();
+            let call = first as i64 - sign * 30_000_000;
+            assert!((before..=after).contains(&call), "{direction:?}");
+            let part = cb.time(480).device_ns.unwrap() - first;
+            assert_eq!(part, 480 * 1_000_000_000 / u64::from(cb.rate));
         }
     }
 

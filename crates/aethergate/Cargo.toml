@@ -22,6 +22,8 @@ runecraft-rt = { workspace = true, features = ["lab-death"] }
 # - mutant_runner_no_poison: a panic does not poison the stream; runner::tests' poisoning test must fail.
 # - mutant_runner_count_first: a panic is counted before the stream is poisoned; runner::tests' ordering test must fail.
 # - mutant_runner_no_split: an oversized call reaches process whole; the split test must fail.
+# - mutant_runner_split_one_time: every part of a split call carries the first part's device time; the split-time test
+#   must fail.
 # - mutant_runner_break_not_stopped: a broken grant keeps calling process; the break test must fail.
 # - mutant_runner_end_unrecorded: a broken grant does not record its cause; the break test must fail.
 # - mutant_hook_stays_realtime: the panic hook keeps the realtime scope; tests/panic_under_guard.rs dies in the
@@ -42,4 +44,4 @@ runecraft-rt = { workspace = true, features = ["lab-death"] }
 # - mutant_default_move_replaces_kept: a default notice replaces a change kept during a recreate;
 #   tests/recreate.rs's kept-rate test fails.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(mutant_runner_count_first)", "cfg(mutant_regrant_no_clock_reset)", "cfg(mutant_recreate_under_stop)", "cfg(mutant_hold_ignored)", "cfg(mutant_default_move_holds)", "cfg(mutant_default_move_any_direction)", "cfg(mutant_default_move_by_id)", "cfg(mutant_default_move_breaks)", "cfg(mutant_default_move_twice)", "cfg(mutant_default_move_before_loss_plays)", "cfg(mutant_default_move_replaces_kept)", "cfg(mutant_runner_no_poison)", "cfg(mutant_runner_no_split)", "cfg(mutant_runner_break_not_stopped)", "cfg(mutant_runner_end_unrecorded)", "cfg(mutant_runner_interrupt_still_calls)", "cfg(mutant_prefer_below_floor_refused)", "cfg(mutant_hook_stays_realtime)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(mutant_runner_split_one_time)", "cfg(mutant_runner_count_first)", "cfg(mutant_regrant_no_clock_reset)", "cfg(mutant_recreate_under_stop)", "cfg(mutant_hold_ignored)", "cfg(mutant_default_move_holds)", "cfg(mutant_default_move_any_direction)", "cfg(mutant_default_move_by_id)", "cfg(mutant_default_move_breaks)", "cfg(mutant_default_move_twice)", "cfg(mutant_default_move_before_loss_plays)", "cfg(mutant_default_move_replaces_kept)", "cfg(mutant_runner_no_poison)", "cfg(mutant_runner_no_split)", "cfg(mutant_runner_break_not_stopped)", "cfg(mutant_runner_end_unrecorded)", "cfg(mutant_runner_interrupt_still_calls)", "cfg(mutant_prefer_below_floor_refused)", "cfg(mutant_hook_stays_realtime)"] }

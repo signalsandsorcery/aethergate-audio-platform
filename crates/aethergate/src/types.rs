@@ -452,6 +452,13 @@ pub struct IoTime {
     /// A monotonic time, in nanoseconds: on an input stream, when the call's first frame was captured, where the device
     /// says; otherwise when the call began.
     pub host_ns: u64,
+    /// When the call's first frame is at the device, in nanoseconds of the host's monotonic clock
+    /// (`runecraft_rt::clock`), where the device or its driver says: on an output stream, when it will be played; on an
+    /// input stream, when it was captured. `None`: not reported, and `host_ns` is the nearest there is.
+    ///
+    /// CoreAudio's time leaves the device's own latency out ([`Granted::latency`]). Other systems may count some of it
+    /// in, so compare times of one device, not of two.
+    pub device_ns: Option<u64>,
     /// Input frames lost since the previous call.
     pub lost_frames: u64,
     /// [`DISCONTINUITY`], [`CLOCK_RESET`] and [`LOST_ESTIMATED`].
@@ -464,9 +471,16 @@ impl IoTime {
         IoTime {
             device_frame,
             host_ns,
+            device_ns: None,
             lost_frames: 0,
             flags,
         }
+    }
+
+    /// The same time, with the moment the first frame is at the device ([`IoTime::device_ns`]).
+    pub fn at_device(mut self, ns: Option<u64>) -> IoTime {
+        self.device_ns = ns;
+        self
     }
 
     /// The same time, after `frames` lost input frames.
