@@ -42,6 +42,10 @@ jobs:
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
       - run: cargo test --workspace --locked --no-fail-fast -- --test-threads 2
       - run: cargo test -p aethergate-cpal --features jack --locked --test linux_jack -- --test-threads 1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test crates/aethergate-web/js/
   windows:
     runs-on: windows-latest
     timeout-minutes: 60
