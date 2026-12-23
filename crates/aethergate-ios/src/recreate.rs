@@ -23,8 +23,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use aethergate::runner::{Reopen, Runner, RunnerControl, Standing, recreate_or_break};
 use aethergate::{
-    CLOCK_RESET, Change, DISCONTINUITY, DeviceId, Event, EventSink, Granted, Interruption, IoTime,
-    OpenError, OpenRequest, Process, Stream,
+    CLOCK_RESET, Change, Counters, DISCONTINUITY, DeviceId, Event, EventSink, Granted,
+    Interruption, IoTime, OpenError, OpenRequest, Process, Stream,
 };
 use runecraft_core::scope;
 
@@ -183,6 +183,7 @@ pub trait RemoteIo: Send {
 
 struct Voice {
     runner: Runner,
+    counters: Arc<Counters>,
     channels: usize,
     /// The start this runner was put in for.
     generation: u32,
@@ -320,6 +321,7 @@ impl RenderSlot {
         let generation = self.with(|held| {
             held.generation = held.generation.wrapping_add(1);
             held.voice = Some(Voice {
+                counters: runner.counters(),
                 runner,
                 channels: channels.max(1),
                 generation: held.generation,
@@ -348,7 +350,13 @@ impl Voice {
         let start = sample_time.map_or(expected.unwrap_or(0), |t| t.max(0.0) as u64);
         self.next = Some(start + frames as u64);
         let flags = match expected {
-            Some(e) if start > e => DISCONTINUITY,
+            Some(e) if start > e => {
+                // iOS has no notice for it: the device's clock went on past the frames it was given.
+                if !cfg!(mutant_ios_gap_uncounted) {
+                    Counters::bump(&self.counters.starved);
+                }
+                DISCONTINUITY
+            }
             Some(e) if start < e => CLOCK_RESET,
             _ => 0,
         };

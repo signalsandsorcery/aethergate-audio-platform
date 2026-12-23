@@ -27,5 +27,6 @@ runecraft-rt.workspace = true
 # - mutant_ios_byte_capacity: a buffer too small for the request is taken as large enough.
 # - mutant_ios_drain_ignored: the stream's state is freed while a callback is still inside.
 # - mutant_ios_rate_unchecked: a unit running at another rate than the session is accepted.
+# - mutant_ios_gap_uncounted: a jump of the device's clock is not counted as starved.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(mutant_ios_admission_bypassed)", "cfg(mutant_ios_stale_generation)", "cfg(mutant_ios_byte_capacity)", "cfg(mutant_ios_drain_ignored)", "cfg(mutant_ios_rate_unchecked)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(mutant_ios_admission_bypassed)", "cfg(mutant_ios_stale_generation)", "cfg(mutant_ios_byte_capacity)", "cfg(mutant_ios_drain_ignored)", "cfg(mutant_ios_rate_unchecked)", "cfg(mutant_ios_gap_uncounted)"] }

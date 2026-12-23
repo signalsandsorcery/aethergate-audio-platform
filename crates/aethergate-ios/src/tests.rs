@@ -912,3 +912,37 @@ fn a_paused_stream_stays_stopped_through_an_interruption_and_a_recreate() {
     );
     s.close();
 }
+
+/// `mutant_ios_gap_uncounted` fails this.
+#[test]
+fn a_gap_in_the_device_clock_is_counted_as_starved_and_a_restart_is_not() {
+    let (p, _) = ramp(0);
+    let granted = Granted::new(
+        DeviceId("t".into()),
+        Direction::Output,
+        48_000,
+        64,
+        2,
+        aethergate::SampleFormat::F32,
+    );
+    let runner = aethergate::runner::Runner::new(p, &granted, None);
+    let counters = runner.counters();
+    let render = Render::alone(runner, 2);
+    let mut out = [0.0; 128];
+    let mut at = |frame: u64| {
+        render.render(&mut out, Some(frame as f64), 1 + frame * 1_000_000 / 48);
+        counters.read().starved
+    };
+    // The first call primes the thread, the second starts the clock.
+    assert_eq!([at(0), at(64), at(128)], [0, 0, 0]);
+    assert_eq!(at(320), 1, "two blocks were never asked for");
+    assert_eq!(at(384), 1, "it goes on without another gap");
+    assert_eq!(at(100), 1, "a clock that starts again is no gap");
+    render.restart();
+    assert_eq!(
+        at(9_600),
+        1,
+        "the pause before a start on purpose is no gap"
+    );
+    assert_eq!(at(9_728), 2);
+}
