@@ -185,7 +185,8 @@ it; it opens the microphone, so Windows shows its indicator.
 
 ## What is planned
 
-- **Web.** [WebRunner](crates/aethergate-web) supplies callback transport primitives.
+- **Web.** [WebRunner](crates/aethergate-web) supplies callback transport primitives. [Render rings](crates/aethergate-web/README.md) render on a Worker and crossfade sources in the
+  AudioWorklet, so slow work (a preset load) never runs on the audio thread.
 - **iOS.** Output plays through RemoteIO. It has run in the iOS simulator only (iPhone 16, iOS 18.2, 2026-12-22), never on a
   phone or tablet. There is no input.
 - **Android.** The host interface is present. Native device open still returns `Unsupported`.
