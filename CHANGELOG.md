@@ -19,6 +19,9 @@
   with `AfterLoss::Hold` plays on where it is for 0.2 s, to see whether its device goes away. A preferred rate that another
   app keeps changing is written again at most once in two seconds. An input that was paused has thirty seconds for its first
   call after the pause, as after an open; it had one. New in its `simulator`: `SimDevice::stop_takes`.
+- `aethergate-coreaudio`: where a Mac's headphone socket and its speaker are one device, a plug that is pulled out is a loss
+  for an output with `AfterLoss::Hold`. It is silent from the system's notice on, and is held. `aethergate-cpal` does not
+  see such a plug.
 - Fixed in `aethergate-cpal` on macOS: headphones that are pulled out could be heard on the speakers for up to half a second,
   because the system moves cpal's default handle by itself. An output with `AfterLoss::Hold` is now opened by its device's
   id, so a change of that device's rate opens it again (`Event::Regranted`), where macOS converted the rate unseen before.

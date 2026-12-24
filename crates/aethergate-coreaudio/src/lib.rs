@@ -11,8 +11,8 @@
 //!   of a second.
 //! - **Headphones that are pulled out do not start the speakers** under [`aethergate::AfterLoss::Hold`], whether they
 //!   leave the list or lose the default first: when the default moves, the stream plays on where it is for 0.2 s, to see
-//!   whether its device goes. This holds for headphones that are a device of their own. Where a Mac's headphone jack and
-//!   its speakers are one device, pulling the plug out is no loss of a device, and the speakers play.
+//!   whether its device goes. Where a Mac's headphone socket and its speaker are one device, the pulled plug counts as a loss
+//!   for such a stream: it is silent from the system's notice on. Every other stream plays on from the speaker.
 //! - **A rate is not fought over.** A stream opened again writes the rate it prefers at most once in two seconds. If another
 //!   app changes it again in that time, the stream takes the device's rate and says so in
 //!   [`aethergate::Granted::fallback`]; one that requires its rate ends.

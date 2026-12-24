@@ -1260,6 +1260,48 @@ fn a_changed_rate_opens_the_stream_again() {
     f.close();
 }
 
+/// A Mac whose headphone socket and speaker are one device: the plug is in the socket.
+fn in_the_socket(bench: &SimBench) {
+    bench.fake.speakers(|d| d.output_source = Some(*b"hdpn"));
+}
+
+#[test]
+fn a_plug_pulled_out_of_the_speakers_own_device_is_a_loss() {
+    let ask = |bench: &SimBench, _: &mut OpenRequest| in_the_socket(bench);
+    let f = Following::with(Direction::Output, AfterLoss::Hold, ask);
+    let frames = || f.stream.counters().read().frames;
+    f.bench.fake.speakers(|d| d.output_source = Some(*b"ispk"));
+    let pulled = frames();
+    let (granted, cause) = f.regranted();
+    assert_eq!(cause, f.lost());
+    assert_eq!(granted.device, f.stream.granted().device, "the same device");
+    assert!(f.stream.is_held());
+    thread::sleep(Duration::from_millis(50));
+    // A call that was under way when the plug came out may end.
+    let heard = frames() - pulled;
+    assert!(heard <= 128, "{heard} frames for the speaker");
+    f.stream.release_hold();
+    f.plays_on("the speaker, once the app wants it");
+    // The plug goes back in.
+    in_the_socket(&f.bench);
+    f.stays_as_it_is(Duration::from_millis(250));
+    f.plays_on("the headphones");
+    f.close();
+}
+
+#[test]
+fn a_pulled_plug_is_a_loss_for_a_held_stream_only() {
+    let ask = |bench: &SimBench, _: &mut OpenRequest| in_the_socket(bench);
+    for (after, now) in [(AfterLoss::Continue, b"ispk"), (AfterLoss::Hold, b"line")] {
+        let f = Following::with(Direction::Output, after, ask);
+        f.bench.fake.speakers(|d| d.output_source = Some(*now));
+        f.stays_as_it_is(Duration::from_millis(250));
+        assert!(!f.stream.is_held());
+        f.plays_on("calls with another source");
+        f.close();
+    }
+}
+
 #[test]
 fn a_stream_takes_another_apps_rate_when_they_would_change_it_for_ever() {
     let ask = |_: &SimBench, r: &mut OpenRequest| {

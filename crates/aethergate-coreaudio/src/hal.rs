@@ -19,7 +19,16 @@ pub(crate) const fn fourcc(s: &[u8; 4]) -> u32 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct IoProcId(pub u64);
 
-/// A registered overload listener.
+/// What a listener counts the notices of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Notice {
+    /// A device's processor overloads.
+    Overload,
+    /// Its output's data source was changed: a built-in output went from the headphone jack to its speaker, or back.
+    OutputSource,
+}
+
+/// A registered listener.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ListenerId(pub u64);
 
@@ -250,13 +259,14 @@ pub(crate) trait Hal: Send {
     fn stop(&mut self, dev: DeviceId, id: IoProcId) -> Result<(), HalError>;
     /// Once this returns `Ok`, the handler is not running and is never called again. On an error it is kept alive.
     fn destroy_io_proc(&mut self, dev: DeviceId, id: IoProcId) -> Result<(), HalError>;
-    /// Starts counting `dev`'s processor overloads into `count`. The returned id removes it.
-    fn add_overload_listener(
+    /// Starts counting `dev`'s notices into `count`. The returned id removes it.
+    fn add_listener(
         &mut self,
         dev: DeviceId,
+        notice: Notice,
         count: Arc<AtomicU64>,
     ) -> Result<ListenerId, HalError>;
-    fn remove_overload_listener(&mut self, dev: DeviceId, id: ListenerId) -> Result<(), HalError>;
+    fn remove_listener(&mut self, dev: DeviceId, id: ListenerId) -> Result<(), HalError>;
 }
 
 /// The names of output channels 1..=total of `dev`, in channel order. A channel the device does not name is

@@ -40,7 +40,10 @@ runecraft-rt = { workspace = true, features = ["lab-death"] }
 # - mutant_coreaudio_resting_is_lost: an input at rest is taken for a lost one; the resting-input test must fail.
 # - mutant_coreaudio_slow_start_is_lost: a reopened input gets a second for its first call and not thirty; the
 #   slow-microphone test must fail.
+# - mutant_coreaudio_socket_gate_open: the system's notice of a pulled plug does not silence the stream at once; the
+#   pulled-plug test must fail.
+# - mutant_coreaudio_socket_unseen: a pulled plug is not taken for a loss; the pulled-plug test must fail.
 # - mutant_coreaudio_rate_war: a rate that another app changes is written again every time; the rate-war test must
 #   fail.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(mutant_coreaudio_held_starts)", "cfg(mutant_coreaudio_reopen_unpauses)", "cfg(mutant_coreaudio_moves_at_once)", "cfg(mutant_coreaudio_default_not_awaited)", "cfg(mutant_coreaudio_late_loss_untold)", "cfg(mutant_coreaudio_stuck_looks_alive)", "cfg(mutant_coreaudio_late_call_not_awaited)", "cfg(mutant_coreaudio_resting_is_lost)", "cfg(mutant_coreaudio_slow_start_is_lost)", "cfg(mutant_coreaudio_rate_war)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(mutant_coreaudio_held_starts)", "cfg(mutant_coreaudio_reopen_unpauses)", "cfg(mutant_coreaudio_moves_at_once)", "cfg(mutant_coreaudio_default_not_awaited)", "cfg(mutant_coreaudio_late_loss_untold)", "cfg(mutant_coreaudio_stuck_looks_alive)", "cfg(mutant_coreaudio_late_call_not_awaited)", "cfg(mutant_coreaudio_resting_is_lost)", "cfg(mutant_coreaudio_slow_start_is_lost)", "cfg(mutant_coreaudio_socket_gate_open)", "cfg(mutant_coreaudio_socket_unseen)", "cfg(mutant_coreaudio_rate_war)"] }

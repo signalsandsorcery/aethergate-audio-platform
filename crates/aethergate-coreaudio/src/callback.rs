@@ -4,7 +4,8 @@
 //! empty, a call is silent.
 
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,8 +15,38 @@ use runecraft_rt::{alloc_guard, clock};
 
 use crate::hal::{Cycle, Handler, Input, Output, Stamp};
 
+/// Closes an output at once when a headphone plug is pulled out of a device that then plays from its speaker, for a stream
+/// that is to be held after a loss. The system's notice closes it. The thread that looks after the stream finds out what
+/// the notice was about, up to a tenth of a second later.
+#[derive(Default)]
+pub(crate) struct SocketGate {
+    /// The system's notices of a changed output source.
+    pub(crate) notices: Arc<AtomicU64>,
+    /// Those that were looked into.
+    seen: AtomicU64,
+    on_headphones: AtomicBool,
+}
+
+impl SocketGate {
+    /// The source was read after `seen` notices.
+    pub(crate) fn looked(&self, seen: u64, on_headphones: bool) {
+        // In this order, so that a plug that was put in does not close the gate for a block.
+        self.seen.store(seen, Ordering::Release);
+        self.on_headphones.store(on_headphones, Ordering::Release);
+    }
+
+    /// Nothing may be heard until somebody has looked. A device that played from its speaker has nothing to be silent about.
+    /// (`--cfg mutant_coreaudio_socket_gate_open` never closes: the pulled-plug test fails.)
+    fn closed(&self) -> bool {
+        self.on_headphones.load(Ordering::Acquire)
+            && self.notices.load(Ordering::Acquire) != self.seen.load(Ordering::Acquire)
+            && !cfg!(mutant_coreaudio_socket_gate_open)
+    }
+}
+
 struct State {
     runner: Option<Runner>,
+    gate: Option<Arc<SocketGate>>,
     /// Frames a second.
     rate: u32,
     direction: Direction,
@@ -44,6 +75,7 @@ unsafe impl Sync for Callback {}
 impl Callback {
     /// A callback with an empty slot.
     pub(crate) fn new(
+        gate: Option<Arc<SocketGate>>,
         rate: u32,
         direction: Direction,
         channels: usize,
@@ -54,6 +86,7 @@ impl Callback {
             restarted: AtomicBool::new(false),
             state: UnsafeCell::new(State {
                 runner: None,
+                gate,
                 rate,
                 direction,
                 scratch: vec![0.0; channels * max_frames].into_boxed_slice(),
@@ -116,6 +149,9 @@ impl Handler for Callback {
 impl State {
     fn cycle(&mut self, cycle: &mut Cycle<'_>) {
         cycle.output.silence();
+        if self.gate.as_ref().is_some_and(|gate| gate.closed()) {
+            return;
+        }
         let Some(runner) = &mut self.runner else {
             return;
         };
