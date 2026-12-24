@@ -52,7 +52,6 @@ pub struct WebRunner {
     rendered_frames: u64,
     /// Set by the first call that comes with its time.
     period: Option<PeriodFinder>,
-    interleaved_in: Vec<f32>,
     interleaved_out: Vec<f32>,
     planar_out: Vec<f32>,
 }
@@ -87,7 +86,6 @@ impl WebRunner {
             sample_rate: sample_rate.max(1),
             rendered_frames: 0,
             period: None,
-            interleaved_in: vec![0.0; buf_len],
             interleaved_out: vec![0.0; buf_len],
             planar_out: vec![0.0; buf_len],
         }
@@ -175,7 +173,8 @@ impl WebRunner {
         self.runner.run(
             n,
             &mut self.interleaved_out[..samples],
-            &self.interleaved_in[..samples],
+            // An output stream records nothing. Silence here would count as a silent input.
+            &[],
             time,
         );
         for f in 0..n {
@@ -344,6 +343,27 @@ mod tests {
         assert!(right.iter().all(|&s| (s + 0.25).abs() < 1e-6));
     }
 
+    /// Keeps the longest input it was given.
+    struct Hears(Arc<AtomicUsize>);
+    impl Process for Hears {
+        fn prepare(&mut self, _granted: &Granted) {}
+        fn process(&mut self, io: &mut Io<'_>) {
+            self.0.fetch_max(io.input.len(), Ordering::Relaxed);
+            io.output.fill(0.0);
+        }
+    }
+
+    #[test]
+    fn an_output_stream_has_no_input_and_counts_none() {
+        let longest = Arc::new(AtomicUsize::new(0));
+        let mut runner = WebRunner::new(Box::new(Hears(longest.clone())), 48_000, 2, 128);
+        for _ in 0..100 {
+            assert_eq!(runner.render_quantum(128), 128);
+        }
+        assert_eq!(longest.load(Ordering::Relaxed), 0);
+        assert_eq!(runner.counters().read().input_silent_frames, 0);
+    }
+
     #[test]
     fn transport_sab_and_message_port_steady_state_64_quanta() {
         // 1. SharedArrayBuffer lock-free SPSC ring across 64 x 128-frame stereo quanta
@@ -399,7 +419,6 @@ mod tests {
     #[test]
     fn transport_sab_wrapping_across_usize_max_and_capacity_stability() {
         let mut runner = WebRunner::new(Box::new(Tone(0.5)), 48_000, 2, 128);
-        let cap_in = runner.interleaved_in.capacity();
         let cap_out = runner.interleaved_out.capacity();
         let cap_planar = runner.planar_out.capacity();
 
@@ -415,7 +434,6 @@ mod tests {
             assert!((popped[0] - 0.5).abs() < 1e-6);
             assert!((popped[1] + 0.5).abs() < 1e-6);
         }
-        assert_eq!(runner.interleaved_in.capacity(), cap_in);
         assert_eq!(runner.interleaved_out.capacity(), cap_out);
         assert_eq!(runner.planar_out.capacity(), cap_planar);
     }

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed: `aethergate-web` gave the process of an output stream an `Io::input` full of zeros. It is empty now, as the type says,
+  and `Counters::input_silent_frames` no longer rises in an app that records nothing.
 - `aethergate-web`: calls that come late are counted in a browser. `WebRunner::render_quantum_at` takes the time of the call,
   finds the device's period from the calls, and `Counters::late` rises as it does elsewhere; one hold can count twice in
   WebKit, which rests after it has caught up. `render_quantum` is unchanged: it makes its time from the frames, and by that
