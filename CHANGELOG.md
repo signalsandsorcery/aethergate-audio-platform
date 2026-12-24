@@ -26,6 +26,10 @@
   because the system moves cpal's default handle by itself. An output with `AfterLoss::Hold` is now opened by its device's
   id, so a change of that device's rate opens it again (`Event::Regranted`), where macOS converted the rate unseen before.
   Every other output keeps the handle. `CpalHost::default_moves_by_itself` says the same of a host made some other way.
+- Fixed in `aethergate-cpal` on Windows: the same, for the moment between the system's move of the default handle and cpal's
+  end of the stream. An output with `AfterLoss::Hold` is opened by its device's id there too. A change of the device's format
+  or rate in the system's settings now opens it again on the same device (`Event::Regranted`, never held), where it played
+  through before. New: `CpalHost::errors_end_streams`, for a host whose streams are dead after an error, as WASAPI's are.
 - `aethergate-cpal`: a stream whose default device went away waits up to a second for the system to name the next default. It
   ended before if it looked too early.
 - `aethergate-cpal`: example `unplug`, for a test by hand that no automated one can make (`docs/real-devices.md`).

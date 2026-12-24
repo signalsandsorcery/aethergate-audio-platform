@@ -146,6 +146,8 @@ pub struct CpalHost {
     remake: Remake,
     /// [`CpalHost::default_moves_by_itself`].
     moves_by_itself: bool,
+    /// [`CpalHost::errors_end_streams`].
+    errors_end: bool,
 }
 
 /// How the backend's own threads (a watch, a stream's owner) get a cpal host of their own: a cpal host cannot be
@@ -186,16 +188,27 @@ impl CpalHost {
         CpalHost::with(make(), Arc::new(move || Some(make())))
     }
 
-    /// Says that this host's system moves an open output on the default-device handle to the new default by itself, without
-    /// ending the stream. The system's own CoreAudio host does that, and is known to; this is for a host made some other way
-    /// that does the same, such as a scripted one. An output that is to be held after its default device was lost
-    /// ([`AfterLoss::Hold`]) is then opened by its device's id and moved by its owner thread, or it would be heard on the
-    /// new device before anybody could look.
+    /// Says that this host's system moves an open output on the default-device handle to the new default by itself. The
+    /// system's own CoreAudio and WASAPI hosts do that, and are known to; this is for a host made some other way that does the
+    /// same, such as a scripted one. An output that is to be held after its default device was lost ([`AfterLoss::Hold`]) is
+    /// then opened by its device's id and moved by its owner thread, or it would be heard on the new device before anybody
+    /// could look.
     ///
-    /// Do not say it of a host whose handle stays on its device, or whose stream ends when the default moves, as WASAPI's
-    /// does: there the handle keeps a stream through changes that end one opened by id.
+    /// On Windows the system moves the stream because cpal activates the handle on the default role ([automatic stream
+    /// routing](https://learn.microsoft.com/en-us/windows/win32/coreaudio/automatic-stream-routing)). cpal ends the stream
+    /// when it is told of the move, which is a moment later.
+    ///
+    /// Do not say it of a host whose handle stays on its device.
     pub fn default_moves_by_itself(mut self) -> CpalHost {
         self.moves_by_itself = true;
+        self
+    }
+
+    /// Says that a stream of this host is dead once it has reported an error, as WASAPI's are, and are known to be. Then a
+    /// stream opened by its device's id is always opened again after one. CoreAudio only pauses a stream when its device's
+    /// rate was set, and such a stream can go on as it is.
+    pub fn errors_end_streams(mut self) -> CpalHost {
+        self.errors_end = true;
         self
     }
 
@@ -203,14 +216,18 @@ impl CpalHost {
         let name = format!("cpal-{:?}", host.id()).to_lowercase();
         #[cfg(target_os = "macos")]
         let moves_by_itself = host.id() == cpal::HostId::CoreAudio;
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        let moves_by_itself = host.id() == cpal::HostId::Wasapi;
+        #[cfg(not(any(target_os = "macos", windows)))]
         let moves_by_itself = false;
+        let errors_end = cfg!(windows) && moves_by_itself;
         CpalHost {
             host,
             name,
             events: Arc::new(Mutex::new(None)),
             remake,
             moves_by_itself,
+            errors_end,
         }
     }
 }
@@ -220,13 +237,15 @@ impl CpalHost {
 /// The system default is opened through cpal's default-device handle. On Windows that is the stream routing every
 /// player relies on: the system keeps a stream on the default role playing through a change of the device's format,
 /// which ends a stream opened on the device by id. What the handle costs there is that the stream ends when the default
-/// moves; the stream's owner reads that end as the move, which a `Recreate` stream follows and which ends a `Stop`
-/// stream with `ResetRequest`. `--cfg mutant_cpal_default_by_id` opens the default through its id: the format-change
+/// moves, after the system has moved it; the stream's owner reads that end as the move, which a `Recreate` stream follows
+/// and which ends a `Stop` stream with `ResetRequest`. `--cfg mutant_cpal_default_by_id` opens the default through its id: the format-change
 /// test fails.
 ///
 /// `follows_by_id`: an output that is to be held after a loss, on a system that moves the handle by itself. Through the
 /// handle, the speakers would play before anybody could look whether headphones were pulled out, so the device is opened
-/// by its id. A stream that is to play on after a loss (`AfterLoss::Continue`) keeps the handle, which moves without a gap. `--cfg mutant_cpal_follows_the_handle` opens the handle: the test of pulled-out headphones on such a system fails.
+/// by its id. A change of the device's format then ends it on Windows, and it is opened again on the same device. A stream
+/// that is to play on after a loss (`AfterLoss::Continue`) keeps the handle. `--cfg mutant_cpal_follows_the_handle` opens
+/// the handle: the test of pulled-out headphones on such a system fails.
 fn find(
     host: &cpal::Host,
     choice: &DeviceChoice,
@@ -1168,6 +1187,8 @@ struct Device {
     restarted: bool,
     /// The stream follows the default and is opened by id ([`CpalHost::default_moves_by_itself`]).
     by_id: bool,
+    /// An error ends a stream here ([`CpalHost::errors_end_streams`]).
+    errors_end: bool,
     /// When such a stream was started again with the grant it already had, the latest times.
     same_again: Vec<Instant>,
     /// It is opened on the default handle after all.
@@ -1180,8 +1201,13 @@ impl Device {
     /// cpal paused a stream opened by id because it was told of a new rate, and the rate is the one the stream has: it is
     /// started again as it is. cpal sets the device's format at every open, and if that made such a notice, opening
     /// again would go on for ever. (`--cfg mutant_cpal_same_rate_reopened` opens again: the same-rate test fails.)
+    ///
+    /// Where the error ended the stream, there is nothing to start: after a change of the format at the same rate it would
+    /// stay silent, and then be held as lost. (`--cfg mutant_cpal_dead_stream_goes_on` starts it: the test of a new format
+    /// under a stream that is to be held fails.)
     fn goes_on(&mut self) -> bool {
-        if !self.by_id || cfg!(mutant_cpal_same_rate_reopened) {
+        let dead = self.errors_end && !cfg!(mutant_cpal_dead_stream_goes_on);
+        if !self.by_id || dead || cfg!(mutant_cpal_same_rate_reopened) {
             return false;
         }
         let (id, direction) = (DeviceChoice::Id(self.on.clone()), self.wiring.direction);
@@ -1563,6 +1589,7 @@ impl Host for CpalHost {
             }
         );
         let by_id = follows && holds && self.moves_by_itself && req.direction == Direction::Output;
+        let errors_end = self.errors_end;
         let device = find(&self.host, &req.device, req.direction, by_id)?;
         let id = id_of(&device).ok_or_else(|| backend("a device without an id"))?;
         let plan = negotiate(req, &Offer::of(&device, req.direction)?)?;
@@ -1644,6 +1671,7 @@ impl Host for CpalHost {
                     parked: None,
                     restarted: false,
                     by_id,
+                    errors_end,
                     same_again: Vec::new(),
                     on_handle: false,
                     wrote: None,

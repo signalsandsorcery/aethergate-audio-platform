@@ -2,13 +2,16 @@
 //! OS): the device steps `aethergate::runner::recreate_or_break` takes here. The rule itself is the runner's and is
 //! tested there; these tests are about what this backend reports to it and how it stops, opens and starts a device.
 //!
-//! The scripted host does what cpal's WASAPI host does: a stream opened through the default-device handle is ended
-//! (`StreamInvalidated`) as soon as the default moves; a change of a device's format ends the streams opened on it by
+//! The scripted host has three modes. In the first ([`World::new`]) the default-device handle stays where it is: a stream
+//! opened through it is ended (`StreamInvalidated`) as soon as the default moves; a change of a device's format ends the streams opened on it by
 //! id (`DeviceNotAvailable`) and leaves those on the default handle playing (the system's stream routing, measured on
 //! a real Windows device); a device whose rate changes ends its streams while it stays listed; an unplugged device
 //! ends them and leaves the list.
 //!
-//! In its other mode ([`World::moving`]) it does what cpal's CoreAudio host does: the system moves the streams on the
+//! In its second mode ([`World::routed`]) it does what cpal's WASAPI host does: all of this, but the system has moved a stream
+//! on the default handle to the new default, where it is heard, a moment before cpal ends it.
+//!
+//! In its third mode ([`World::moving`]) it does what cpal's CoreAudio host does: the system moves the streams on the
 //! default handle to the new default and they play on; a stream opened by id is paused and told when its device's rate
 //! changes, and ended when the device goes away; an open writes the rate to the device.
 
@@ -52,6 +55,8 @@ struct World {
     opens: AtomicU64,
     /// The system moves the default handle by itself, and an open writes the device's rate.
     moves_itself: AtomicBool,
+    /// The system moves the default handle by itself, and a moment later cpal ends the stream.
+    routes: AtomicBool,
     /// Every start of a stream opened by id is followed by a notice of a new rate, which is the old one.
     echoes: AtomicBool,
     /// The devices that sound came out of.
@@ -70,6 +75,22 @@ impl World {
         let w = World::new();
         w.moves_itself.store(true, Ordering::Release);
         w
+    }
+
+    fn routed() -> Arc<World> {
+        let w = World::new();
+        w.routes.store(true, Ordering::Release);
+        w
+    }
+
+    /// The moment between the system's move of the handle and cpal's end of its stream.
+    fn route(&self, to: &str) {
+        if self.routes.load(Ordering::Acquire) && !to.is_empty() {
+            for l in self.live.lock().unwrap().iter().filter(|l| l.via_default) {
+                *l.device.lock().unwrap() = to.into();
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
     }
 
     fn moves_itself(&self) -> bool {
@@ -149,6 +170,7 @@ impl World {
             }
             return;
         }
+        self.route(to);
         self.end(cpal::ErrorKind::StreamInvalidated, 1, |l| l.via_default);
     }
 
@@ -162,12 +184,14 @@ impl World {
                 next = Some(d.0.clone());
             }
         }
-        {
+        let default = {
             let mut default = self.default.lock().unwrap();
             if *default == id {
                 *default = next.unwrap_or_default();
             }
-        }
+            default.clone()
+        };
+        self.route(&default);
         self.end(cpal::ErrorKind::DeviceNotAvailable, 1, |l| {
             *l.device.lock().unwrap() == id || l.via_default
         });
@@ -443,6 +467,7 @@ impl Drop for SimStream {
 
 fn host(world: &Arc<World>) -> CpalHost {
     let (world, moves_itself) = (world.clone(), world.moves_itself());
+    let routes = world.routes.load(Ordering::Acquire);
     let host = CpalHost::from_factory(move || {
         cpal::platform::CustomHost::from_host(Sim {
             world: world.clone(),
@@ -453,6 +478,8 @@ fn host(world: &Arc<World>) -> CpalHost {
     });
     if moves_itself {
         host.default_moves_by_itself()
+    } else if routes {
+        host.default_moves_by_itself().errors_end_streams()
     } else {
         host
     }
@@ -720,6 +747,59 @@ fn a_format_change_leaves_default_streams_playing_and_ends_one_opened_by_id() {
     }
 }
 
+/// The same change under a stream that follows the default and is to be held after a loss, on a system that moves the
+/// default handle by itself and ends streams: it was opened by id, so the change ends it. It is opened again on the same
+/// device, is not held, and the speakers stay silent. The other streams on the default do not notice.
+/// (`--cfg mutant_cpal_dead_stream_goes_on` fails it.)
+#[test]
+fn a_new_format_opens_a_stream_that_is_to_be_held_again_on_its_device() {
+    let world = World::routed();
+    let o = open(&world, DeviceChoice::Default, recreate(AfterLoss::Hold));
+    let others = [OnChange::Stop, recreate(AfterLoss::Continue)]
+        .map(|on_change| open(&world, DeviceChoice::Default, on_change));
+    for generation in 1..=2 {
+        world.change_format("a");
+        let (on, rate, now, cause) = regranted(&o);
+        assert_eq!((on, rate, now), (id("a"), 48_000, generation));
+        assert_eq!(cause, Event::ResetRequest(id("a")));
+        assert!(!o.stream.is_held(), "a new format is not a loss");
+        plays_on(&o);
+    }
+    world.set_rate("a", 44_100);
+    let (on, rate, ..) = regranted(&o);
+    assert_eq!((on, rate), (id("a"), 44_100));
+    assert!(!o.stream.is_held());
+    plays_on(&o);
+    assert!(!world.was_heard("b"));
+    // Its own device pulled out after all that: held, as ever.
+    world.unplug_late("a", "b", Duration::from_millis(80));
+    let (on, _, _, cause) = regranted(&o);
+    assert_eq!((on, cause), (id("b"), Event::Lost(id("a"))));
+    assert!(o.stream.is_held());
+    o.stream.close();
+    for o in others {
+        o.stream.close();
+    }
+}
+
+/// A format that changes again and again within two seconds: the stream goes back to the handle, and the grant says so.
+#[test]
+fn a_format_that_keeps_changing_puts_the_stream_on_the_handle() {
+    let world = World::routed();
+    let o = open(&world, DeviceChoice::Default, recreate(AfterLoss::Hold));
+    for _ in 0..3 {
+        world.change_format("a");
+        regranted(&o);
+        assert!(!o.stream.is_held());
+    }
+    let why = o.stream.grant().fallback.expect("a reason");
+    assert!(why.contains("for a moment before it is held"), "{why}");
+    world.change_format("a");
+    plays_on(&o);
+    assert_eq!(o.stream.grant().generation, 3, "the handle stays");
+    o.stream.close();
+}
+
 /// The default device is pulled out: the stream is opened on the new default, then held or not as asked.
 #[test]
 fn a_lost_default_is_held_or_plays_on_as_asked() {
@@ -889,8 +969,11 @@ fn pulled_out_headphones_are_never_heard_on_speakers_the_system_moves_to() {
             w.move_default("b");
         }),
     ];
-    for (order, pull_out) in orders {
-        let world = World::moving();
+    for ((order, pull_out), make) in orders
+        .into_iter()
+        .flat_map(|o| [(o, World::moving as fn() -> Arc<World>), (o, World::routed)])
+    {
+        let world = make();
         let o = open(&world, DeviceChoice::Default, recreate(AfterLoss::Hold));
         until("sound", || world.was_heard("a"));
         pull_out(&world);
@@ -928,7 +1011,7 @@ fn no_default_for_a_while_opens_nothing() {
 /// it.)
 #[test]
 fn a_lost_device_waits_for_the_next_default() {
-    for world in [World::new(), World::moving()] {
+    for world in [World::new(), World::routed(), World::moving()] {
         let o = open(&world, DeviceChoice::Default, recreate(AfterLoss::Hold));
         world.leave("a");
         std::thread::sleep(Duration::from_millis(400));
@@ -943,20 +1026,25 @@ fn a_lost_device_waits_for_the_next_default() {
 /// Without another device there is nothing to wait for: the stream ends as lost.
 #[test]
 fn a_lost_device_with_no_other_ends_the_stream() {
-    let world = World::moving();
-    let o = open(&world, DeviceChoice::Default, recreate(AfterLoss::Hold));
-    world.leave("a");
-    until("the end", || o.stream.is_stopped());
-    assert_eq!(o.stream.ended_by(), Some(Event::Lost(id("a"))));
-    o.stream.close();
+    for world in [World::routed(), World::moving()] {
+        let o = open(&world, DeviceChoice::Default, recreate(AfterLoss::Hold));
+        world.leave("a");
+        until("the end", || o.stream.is_stopped());
+        assert_eq!(o.stream.ended_by(), Some(Event::Lost(id("a"))));
+        o.stream.close();
+    }
 }
 
 /// A default moved by hand is followed there too. A stream that is not to be held stays on the handle, and the system moves
-/// it.
+/// it. On Windows cpal then ends it, and it is opened again.
 #[test]
 fn a_default_the_system_moves_by_hand_is_followed() {
-    for after in [AfterLoss::Hold, AfterLoss::Continue] {
-        let world = World::moving();
+    for (after, world) in [
+        (AfterLoss::Hold, World::moving()),
+        (AfterLoss::Continue, World::moving()),
+        (AfterLoss::Hold, World::routed()),
+        (AfterLoss::Continue, World::routed()),
+    ] {
         let o = open(&world, DeviceChoice::Default, recreate(after));
         let by_id = world.live.lock().unwrap().iter().all(|l| !l.via_default);
         assert_eq!(by_id, after == AfterLoss::Hold);
@@ -1072,6 +1160,14 @@ fn the_scripted_contract_holds() {
         }
     };
     contract::all_scripted(bench, &e);
+    let routed = || {
+        let world = World::routed();
+        WorldBench {
+            host: host(&world),
+            world,
+        }
+    };
+    contract::all_scripted(routed, &e);
     let moving = || {
         let world = World::moving();
         WorldBench {
