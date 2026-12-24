@@ -3,8 +3,9 @@
 ## Unreleased
 
 - `aethergate-web`: calls that come late are counted in a browser. `WebRunner::render_quantum_at` takes the time of the call,
-  finds the device's period from the calls, and `Counters::late` rises as it does elsewhere. `render_quantum` is unchanged:
-  it makes its time from the frames, and by that no call is late. `js/engine-worklet.js` gives the engine's `render` the
+  finds the device's period from the calls, and `Counters::late` rises as it does elsewhere; one hold can count twice in
+  WebKit, which rests after it has caught up. `render_quantum` is unchanged: it makes its time from the frames, and by that
+  no call is late. `js/engine-worklet.js` gives the engine's `render` the
   time as a second argument, which an engine can leave out. `WebRunner::counters` gives the counters out.
 - `Runner::set_late_period`: the period that `Counters::late` goes by, for a host that learns it after the open.
 - `aethergate-web`: a ready AudioWorklet for an engine compiled to WebAssembly (`js/engine-worklet.js`), and the page's side
