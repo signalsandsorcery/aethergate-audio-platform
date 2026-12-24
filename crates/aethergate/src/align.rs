@@ -322,6 +322,19 @@ impl Laid {
         self.end = frame + frames;
     }
 
+    /// Begin again with the same room, for the next recording: nothing is laid down, and every count is 0. Never
+    /// allocates.
+    pub fn clear(&mut self) {
+        self.samples.clear();
+        self.gaps.clear();
+        self.first = None;
+        self.end = 0;
+        self.unkept = 0;
+        self.gap_frames = 0;
+        self.gaps_unlisted = 0;
+        self.went_back = 0;
+    }
+
     /// Lay down `n` frames: `samples`, or silence.
     fn keep(&mut self, samples: Option<&[f32]>, n: usize) {
         let room = (self.room - self.samples.len()) / self.channels;
@@ -745,6 +758,38 @@ mod tests {
             }]
         );
         assert_eq!((laid.gap_frames(), laid.gaps_unlisted()), (40, 1));
+    }
+
+    #[test]
+    fn cleared_it_is_as_new_in_the_same_room() {
+        let mut laid = Laid::new(100, 2, 1);
+        let room = (laid.samples.as_ptr(), laid.samples.capacity());
+        let list = (laid.gaps.as_ptr(), laid.gaps.capacity());
+        // Everything that is counted: a gap listed, one unlisted, frames that came again, and more than fits.
+        laid.lay(0, 0, &block(0, 60));
+        laid.lay(70, 0, &block(70, 20));
+        laid.lay(80, 0, &block(80, 10));
+        laid.lay(150, 0, &block(150, 10));
+        assert!(laid.unkept() > 0 && laid.went_back() > 0 && laid.gaps_unlisted() > 0);
+        laid.clear();
+        assert_eq!((laid.first(), laid.end(), laid.frames()), (None, 0, 0));
+        assert_eq!(
+            (laid.unkept(), laid.went_back(), laid.gaps_unlisted()),
+            (0, 0, 0)
+        );
+        assert_eq!(
+            (laid.gap_frames(), laid.gaps().len(), laid.samples().len()),
+            (0, 0, 0)
+        );
+        // The next recording begins at a frame of its own, in the room of the first.
+        laid.lay(5_000, 0, &block(5_000, 100));
+        assert_eq!(
+            (laid.first(), laid.end(), laid.unkept()),
+            (Some(5_000), 5_100, 0)
+        );
+        assert_eq!(laid.samples(), block(5_000, 100));
+        assert_eq!((laid.samples.as_ptr(), laid.samples.capacity()), room);
+        assert_eq!((laid.gaps.as_ptr(), laid.gaps.capacity()), list);
     }
 
     #[test]
