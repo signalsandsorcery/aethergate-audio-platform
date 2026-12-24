@@ -22,7 +22,9 @@
 //!   question; the app does. Nothing is ever written to an input device.
 //! - **An input says what it lost:** [`aethergate::IoTime::lost_frames`] is the device's own count. One that stops being
 //!   called is lost after a second; the first call after a start may take thirty.
-//! - **Not yet:** choosing the buffer size, workgroups.
+//! - **Not yet:** choosing the buffer size, workgroups, a lock for each device. While a device that died does not come back
+//!   from being stopped, every other call into the same host waits for it, and so does closing its stream. The stream
+//!   itself has ended as lost by then.
 //!
 //! The logic is portable and tested on a simulated device. `CoreAudioHost::new`, the real one, exists on macOS only.
 //! With the `simulator` feature (off by default, for tests only), its `simulator` module scripts devices behind
