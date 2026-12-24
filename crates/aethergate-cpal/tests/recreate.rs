@@ -1,0 +1,683 @@
+//! A stream opened with `OnChange::Recreate` on this backend, against a scripted cpal host with two devices (every
+//! OS): the device steps `aethergate::runner::recreate_or_break` takes here. The rule itself is the runner's and is
+//! tested there; these tests are about what this backend reports to it and how it stops, opens and starts a device.
+//!
+//! The scripted host does what cpal's WASAPI host does: a stream opened through the default-device handle is ended
+//! (`StreamInvalidated`) as soon as the default moves; a device whose rate changes ends its streams
+//! (`DeviceNotAvailable`) while it stays listed; an unplugged device ends them and leaves the list.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use aethergate::{
+    AfterLoss, CLOCK_RESET, Change, DISCONTINUITY, DeviceChoice, DeviceId, Direction, Event,
+    EventSink, Granted, Host, Io, OnChange, OpenRequest, Process, RoleReport, Stream, ThreadClass,
+    Want,
+};
+use aethergate_cpal::CpalHost;
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+
+/// N1 here too: an allocation inside a call's realtime scope, before, across or after a recreate, aborts the test.
+#[global_allocator]
+static ALLOC: runecraft_rt::alloc_guard::GuardedAlloc = runecraft_rt::alloc_guard::GuardedAlloc;
+
+type OnError = Box<dyn FnMut(cpal::Error) + Send>;
+
+/// One live scripted stream, as the world sees it.
+struct Live {
+    device: String,
+    via_default: bool,
+    dead: Arc<AtomicBool>,
+    on_error: OnError,
+}
+
+#[derive(Default)]
+struct World {
+    /// (id, rate, present)
+    devices: Mutex<Vec<(String, u32, bool)>>,
+    default: Mutex<String>,
+    live: Mutex<Vec<Live>>,
+    refuse_opens: AtomicBool,
+    opens: AtomicU64,
+}
+
+impl World {
+    fn new() -> Arc<World> {
+        let w = World::default();
+        *w.devices.lock().unwrap() = vec![("a".into(), 48_000, true), ("b".into(), 48_000, true)];
+        *w.default.lock().unwrap() = "a".into();
+        Arc::new(w)
+    }
+
+    /// End every live stream `which` picks, with `kind`, the way cpal's stream thread does: it reports and stops.
+    fn end(&self, kind: cpal::ErrorKind, times: usize, which: impl Fn(&Live) -> bool) {
+        for l in self.live.lock().unwrap().iter_mut().filter(|l| which(l)) {
+            l.dead.store(true, Ordering::Release);
+            for _ in 0..times {
+                (l.on_error)(cpal::Error::new(kind));
+            }
+        }
+    }
+
+    /// The device's rate changes in the system's settings: it stays listed, its streams are invalidated.
+    fn set_rate(&self, id: &str, rate: u32) {
+        for d in self
+            .devices
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .filter(|d| d.0 == id)
+        {
+            d.1 = rate;
+        }
+        self.end(cpal::ErrorKind::DeviceNotAvailable, 1, |l| l.device == id);
+    }
+
+    /// The system default moves; both devices stay.
+    fn move_default(&self, to: &str) {
+        *self.default.lock().unwrap() = to.into();
+        self.end(cpal::ErrorKind::StreamInvalidated, 1, |l| l.via_default);
+    }
+
+    /// The device is pulled out. If it was the default, the other one becomes it.
+    fn unplug(&self, id: &str) {
+        let mut next = None;
+        for d in self.devices.lock().unwrap().iter_mut() {
+            if d.0 == id {
+                d.2 = false;
+            } else if d.2 {
+                next = Some(d.0.clone());
+            }
+        }
+        {
+            let mut default = self.default.lock().unwrap();
+            if *default == id {
+                *default = next.unwrap_or_default();
+            }
+        }
+        self.end(cpal::ErrorKind::DeviceNotAvailable, 1, |l| {
+            l.device == id || l.via_default
+        });
+    }
+}
+
+/// The scripted host, and one of its devices (the same type, as cpal's custom host wants one `Clone` type).
+#[derive(Clone)]
+struct Sim {
+    world: Arc<World>,
+    id: String,
+    via_default: bool,
+}
+
+// cpal asks these of a custom host's device.
+impl std::fmt::Debug for Sim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Sim({}, via default: {})", self.id, self.via_default)
+    }
+}
+impl std::fmt::Display for Sim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Scripted {}", self.id)
+    }
+}
+impl PartialEq for Sim {
+    fn eq(&self, other: &Sim) -> bool {
+        self.id == other.id && self.via_default == other.via_default
+    }
+}
+impl Eq for Sim {}
+impl std::hash::Hash for Sim {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+        self.via_default.hash(state);
+    }
+}
+
+struct SimStream {
+    playing: Arc<AtomicBool>,
+    exit: Arc<AtomicBool>,
+    dead: Arc<AtomicBool>,
+    world: Arc<World>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+const SIZES: cpal::SupportedBufferSize = cpal::SupportedBufferSize::Range { min: 64, max: 8192 };
+
+impl HostTrait for Sim {
+    type Devices = std::vec::IntoIter<Sim>;
+    type Device = Sim;
+    fn is_available() -> bool {
+        true
+    }
+    fn devices(&self) -> Result<Self::Devices, cpal::Error> {
+        let all: Vec<Sim> = self
+            .world
+            .devices
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|d| d.2)
+            .map(|d| Sim {
+                world: self.world.clone(),
+                id: d.0.clone(),
+                via_default: false,
+            })
+            .collect();
+        Ok(all.into_iter())
+    }
+    fn default_input_device(&self) -> Option<Sim> {
+        None
+    }
+    fn default_output_device(&self) -> Option<Sim> {
+        let id = self.world.default.lock().unwrap().clone();
+        (!id.is_empty()).then(|| Sim {
+            world: self.world.clone(),
+            id,
+            via_default: true,
+        })
+    }
+}
+
+impl Sim {
+    fn rate(&self) -> Option<u32> {
+        self.world
+            .devices
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|d| d.0 == self.id && d.2)
+            .map(|d| d.1)
+    }
+}
+
+impl DeviceTrait for Sim {
+    type SupportedInputConfigs = std::iter::Empty<cpal::SupportedStreamConfigRange>;
+    type SupportedOutputConfigs = std::iter::Once<cpal::SupportedStreamConfigRange>;
+    type Stream = SimStream;
+    fn description(&self) -> Result<cpal::DeviceDescription, cpal::Error> {
+        Ok(cpal::DeviceDescriptionBuilder::new(format!("Scripted {}", self.id)).build())
+    }
+    fn id(&self) -> Result<cpal::DeviceId, cpal::Error> {
+        Ok(cpal::DeviceId::new(cpal::HostId::Custom, self.id.clone()))
+    }
+    fn supported_input_configs(&self) -> Result<Self::SupportedInputConfigs, cpal::Error> {
+        Ok(std::iter::empty())
+    }
+    fn supported_output_configs(&self) -> Result<Self::SupportedOutputConfigs, cpal::Error> {
+        Ok(std::iter::once(cpal::SupportedStreamConfigRange::new(
+            2,
+            44_100,
+            96_000,
+            SIZES,
+            cpal::SampleFormat::F32,
+        )))
+    }
+    fn default_input_config(&self) -> Result<cpal::SupportedStreamConfig, cpal::Error> {
+        Err(cpal::Error::new(cpal::ErrorKind::UnsupportedConfig))
+    }
+    fn default_output_config(&self) -> Result<cpal::SupportedStreamConfig, cpal::Error> {
+        let rate = self
+            .rate()
+            .ok_or(cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable))?;
+        Ok(cpal::SupportedStreamConfig::new(
+            2,
+            rate,
+            SIZES,
+            cpal::SampleFormat::F32,
+        ))
+    }
+    fn build_input_stream_raw<D, E>(
+        &self,
+        _: cpal::StreamConfig,
+        _: cpal::SampleFormat,
+        _: D,
+        _: E,
+        _: Option<Duration>,
+    ) -> Result<SimStream, cpal::Error>
+    where
+        D: FnMut(&cpal::Data, &cpal::InputCallbackInfo) + Send + 'static,
+        E: FnMut(cpal::Error) + Send + 'static,
+    {
+        Err(cpal::Error::new(cpal::ErrorKind::UnsupportedConfig))
+    }
+    fn build_output_stream_raw<D, E>(
+        &self,
+        config: cpal::StreamConfig,
+        _: cpal::SampleFormat,
+        mut call: D,
+        on_error: E,
+        _: Option<Duration>,
+    ) -> Result<SimStream, cpal::Error>
+    where
+        D: FnMut(&mut cpal::Data, &cpal::OutputCallbackInfo) + Send + 'static,
+        E: FnMut(cpal::Error) + Send + 'static,
+    {
+        let cpal::BufferSize::Fixed(frames) = config.buffer_size else {
+            return Err(cpal::Error::new(cpal::ErrorKind::UnsupportedConfig));
+        };
+        self.world.opens.fetch_add(1, Ordering::SeqCst);
+        if self.world.refuse_opens.load(Ordering::Acquire) || self.rate().is_none() {
+            return Err(cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable));
+        }
+        let (playing, exit, dead) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        self.world.live.lock().unwrap().push(Live {
+            device: self.id.clone(),
+            via_default: self.via_default,
+            dead: dead.clone(),
+            on_error: Box::new(on_error),
+        });
+        let (plays, ended, died) = (playing.clone(), exit.clone(), dead.clone());
+        let period = Duration::from_secs_f64(f64::from(frames) / f64::from(config.sample_rate));
+        let thread = std::thread::spawn(move || {
+            let mut buffer = vec![0.0f32; frames as usize * 2];
+            let zero = cpal::StreamInstant::ZERO;
+            let info = cpal::OutputCallbackInfo::new(cpal::OutputStreamTimestamp {
+                callback: zero,
+                playback: zero,
+            });
+            while !ended.load(Ordering::Acquire) {
+                if plays.load(Ordering::Acquire) && !died.load(Ordering::Acquire) {
+                    let (data, len) = (buffer.as_mut_ptr().cast(), buffer.len());
+                    // SAFETY: `data` points at `len` f32 samples that nothing else uses until the call returns.
+                    let mut data =
+                        unsafe { cpal::Data::from_parts(data, len, cpal::SampleFormat::F32) };
+                    call(&mut data, &info);
+                }
+                std::thread::sleep(period);
+            }
+        });
+        Ok(SimStream {
+            playing,
+            exit,
+            dead,
+            world: self.world.clone(),
+            thread: Some(thread),
+        })
+    }
+}
+
+impl StreamTrait for SimStream {
+    fn play(&self) -> Result<(), cpal::Error> {
+        self.playing.store(true, Ordering::Release);
+        Ok(())
+    }
+    fn pause(&self) -> Result<(), cpal::Error> {
+        self.playing.store(false, Ordering::Release);
+        Ok(())
+    }
+    fn now(&self) -> cpal::StreamInstant {
+        cpal::StreamInstant::ZERO
+    }
+    fn buffer_size(&self) -> Result<cpal::FrameCount, cpal::Error> {
+        Err(cpal::Error::new(cpal::ErrorKind::UnsupportedOperation))
+    }
+}
+
+impl Drop for SimStream {
+    fn drop(&mut self) {
+        self.exit.store(true, Ordering::Release);
+        let _ = self.thread.take().map(|t| t.join());
+        self.world
+            .live
+            .lock()
+            .unwrap()
+            .retain(|l| !Arc::ptr_eq(&l.dead, &self.dead));
+    }
+}
+
+fn host(world: &Arc<World>) -> CpalHost {
+    let world = world.clone();
+    CpalHost::from_factory(move || {
+        cpal::platform::CustomHost::from_host(Sim {
+            world: world.clone(),
+            id: String::new(),
+            via_default: false,
+        })
+        .into()
+    })
+}
+
+/// What the process saw.
+#[derive(Default)]
+struct Seen {
+    calls: AtomicU64,
+    /// Each `prepare`: (device, rate, generation).
+    prepares: Mutex<Vec<(String, u32, u32)>>,
+    /// The flags of the first call after each `prepare`, kept in an atomic (the call allocates nothing).
+    first_flags: AtomicU64,
+    armed: AtomicBool,
+    dropped: AtomicU64,
+}
+
+struct Rec(Arc<Seen>);
+
+impl Process for Rec {
+    fn prepare(&mut self, g: &Granted) {
+        self.0
+            .prepares
+            .lock()
+            .unwrap()
+            .push((g.device.0.clone(), g.rate, g.generation));
+        self.0.armed.store(true, Ordering::SeqCst);
+    }
+    fn process(&mut self, io: &mut Io<'_>) {
+        if self.0.armed.swap(false, Ordering::SeqCst) {
+            self.0
+                .first_flags
+                .store(u64::from(io.time.flags), Ordering::SeqCst);
+        }
+        self.0.calls.fetch_add(1, Ordering::SeqCst);
+        io.output.fill(0.0);
+    }
+}
+
+impl Drop for Rec {
+    fn drop(&mut self) {
+        self.0.dropped.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn request(device: DeviceChoice, on_change: OnChange) -> OpenRequest {
+    let mut r = OpenRequest::new(Direction::Output);
+    r.device = device;
+    r.on_change = on_change;
+    r.role = ThreadClass::Normal;
+    r.period_frames = Want::Require(256);
+    r
+}
+
+fn recreate(after: AfterLoss) -> OnChange {
+    OnChange::Recreate {
+        after_lost_default: after,
+    }
+}
+
+struct Opened {
+    stream: Stream,
+    seen: Arc<Seen>,
+    events: mpsc::Receiver<Event>,
+    _watch: aethergate::Watch,
+}
+
+fn open(world: &Arc<World>, device: DeviceChoice, on_change: OnChange) -> Opened {
+    let host = host(world);
+    let (sink, events) = EventSink::channel(64);
+    let watch = host.watch(sink).unwrap();
+    let seen = Arc::new(Seen::default());
+    let stream = host
+        .open(&request(device, on_change), Box::new(Rec(seen.clone())))
+        .unwrap();
+    until("the first calls", || seen.calls.load(Ordering::SeqCst) >= 3);
+    Opened {
+        stream,
+        seen,
+        events,
+        _watch: watch,
+    }
+}
+
+fn until(what: &str, f: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while !f() {
+        assert!(Instant::now() < end, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn id(s: &str) -> DeviceId {
+    DeviceId(format!("custom:{s}"))
+}
+
+/// The next `Regranted` among the stream's events: (device, rate, generation, cause).
+fn regranted(o: &Opened) -> (DeviceId, u32, u32, Event) {
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        match o.events.recv_timeout(Duration::from_millis(50)) {
+            Ok(Event::Regranted { id, granted, cause }) => {
+                assert_eq!(granted.role, RoleReport::Pending, "known only after a call");
+                return (id, granted.rate, granted.generation, *cause);
+            }
+            _ => assert!(Instant::now() < end, "no Regranted"),
+        }
+    }
+}
+
+/// The stream's calls go on: at least three more from now.
+fn plays_on(o: &Opened) {
+    let at = o.seen.calls.load(Ordering::SeqCst);
+    until("calls on the new grant", || {
+        o.seen.calls.load(Ordering::SeqCst) >= at + 3
+    });
+}
+
+/// No call for a while.
+fn rests(o: &Opened) {
+    std::thread::sleep(Duration::from_millis(60));
+    let at = o.seen.calls.load(Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(o.seen.calls.load(Ordering::SeqCst), at, "no call");
+}
+
+/// The device's rate changes while it stays there: the stream is opened again on it, behind the same `Stream` and
+/// `Process`, and plays on. (`--cfg mutant_cpal_broke_always_lost` fails it: a rate change is not a loss.)
+#[test]
+fn a_rate_change_opens_the_same_device_again_and_plays_on() {
+    let world = World::new();
+    let o = open(&world, DeviceChoice::Default, recreate(AfterLoss::Hold));
+    assert_eq!(o.stream.grant().generation, 0);
+    world.set_rate("a", 44_100);
+    let (on, rate, generation, cause) = regranted(&o);
+    assert_eq!((on, rate, generation), (id("a"), 44_100, 1));
+    assert_eq!(
+        cause,
+        Event::ResetRequest(id("a")),
+        "still listed: not a loss"
+    );
+    plays_on(&o);
+    assert!(!o.stream.is_held(), "a rate change never holds");
+    assert!(!o.stream.is_stopped());
+    assert_eq!(
+        *o.seen.prepares.lock().unwrap(),
+        vec![
+            ("custom:a".to_string(), 48_000, 0),
+            ("custom:a".to_string(), 44_100, 1)
+        ],
+        "the same Process, prepared again"
+    );
+    assert_eq!(
+        o.seen.first_flags.load(Ordering::SeqCst),
+        u64::from(CLOCK_RESET | DISCONTINUITY),
+        "the first call on the new grant says the clock started again"
+    );
+    // The thread's class is announced once the new thread has made its first call, and the grant says the same.
+    let role = until_role(&o);
+    assert_eq!(o.stream.grant().role, role);
+    assert_ne!(role, RoleReport::Pending);
+    assert_eq!(o.stream.grant().rate, 44_100);
+    o.stream.close();
+    assert_eq!(o.seen.dropped.load(Ordering::SeqCst), 1, "dropped once");
+}
+
+/// The role announcement that follows a regrant.
+fn until_role(o: &Opened) -> RoleReport {
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        match o.events.recv_timeout(Duration::from_millis(50)) {
+            Ok(Event::Changed {
+                what: Change::Role(role),
+                ..
+            }) => return role,
+            _ => assert!(Instant::now() < end, "no role announcement"),
+        }
+    }
+}
+
+/// The default moves while the old device is still there: a `Recreate` stream on the default moves with it and plays
+/// on, whatever `after_lost_default` says.
+#[test]
+fn a_moved_default_moves_the_stream_and_never_holds() {
+    let world = World::new();
+    let o = open(&world, DeviceChoice::Default, recreate(AfterLoss::Hold));
+    world.move_default("b");
+    let (on, _, generation, cause) = regranted(&o);
+    assert_eq!((on, generation), (id("b"), 1));
+    // Windows: the stream was opened by id, so nothing ended it and the move itself is the cause.
+    if cfg!(windows) {
+        assert_eq!(
+            cause,
+            Event::DefaultChanged {
+                direction: Direction::Output
+            }
+        );
+    }
+    plays_on(&o);
+    assert!(
+        !o.stream.is_held(),
+        "the old device is still there: no hold"
+    );
+    assert_eq!(o.stream.grant().device, id("b"));
+    // The move is followed once: the look that follows finds the stream on the default.
+    std::thread::sleep(Duration::from_millis(1_200));
+    assert_eq!(o.stream.grant().generation, 1);
+    o.stream.close();
+}
+
+/// Windows: a stream that does not follow the default is left playing where it is when the default moves, as the
+/// contract says. cpal's own default-device handle would end it. (`--cfg mutant_cpal_default_by_handle` fails it.)
+#[cfg(windows)]
+#[test]
+fn a_stream_that_does_not_follow_is_left_alone_when_the_default_moves() {
+    let world = World::new();
+    let o = open(&world, DeviceChoice::Default, OnChange::Stop);
+    world.move_default("b");
+    std::thread::sleep(Duration::from_millis(1_200));
+    assert!(!o.stream.is_stopped(), "a Stop stream stays on its device");
+    assert_eq!(o.stream.grant().device, id("a"));
+    plays_on(&o);
+    assert_eq!(
+        world.opens.load(Ordering::SeqCst),
+        1,
+        "nothing was opened again"
+    );
+    o.stream.close();
+}
+
+/// The default device is pulled out: the stream is opened on the new default, then held or not as asked.
+#[test]
+fn a_lost_default_is_held_or_plays_on_as_asked() {
+    for after in [AfterLoss::Hold, AfterLoss::Continue] {
+        let world = World::new();
+        let o = open(&world, DeviceChoice::Default, recreate(after));
+        world.unplug("a");
+        let (on, _, generation, cause) = regranted(&o);
+        assert_eq!((on, generation), (id("b"), 1), "{after:?}");
+        assert_eq!(cause, Event::Lost(id("a")), "{after:?}");
+        if after == AfterLoss::Hold {
+            assert!(o.stream.is_held());
+            rests(&o);
+            o.stream.release_hold();
+        }
+        assert!(!o.stream.is_held());
+        plays_on(&o);
+        // The default's move, seen after the loss, moves nothing more.
+        std::thread::sleep(Duration::from_millis(1_200));
+        assert_eq!(o.stream.grant().generation, 1, "{after:?}");
+        o.stream.close();
+    }
+}
+
+/// A stream on a device chosen by id stays on it when the default moves, and ends when its device is lost.
+#[test]
+fn a_chosen_device_is_kept_until_it_is_lost() {
+    let world = World::new();
+    let o = open(
+        &world,
+        DeviceChoice::Id(id("a")),
+        recreate(AfterLoss::Continue),
+    );
+    world.move_default("b");
+    std::thread::sleep(Duration::from_millis(1_200));
+    assert_eq!(o.stream.grant().device, id("a"));
+    assert_eq!(o.stream.grant().generation, 0);
+    plays_on(&o);
+    world.unplug("a");
+    until("the end", || o.stream.is_stopped());
+    assert_eq!(o.stream.ended_by(), Some(Event::Lost(id("a"))));
+    o.stream.close();
+    assert_eq!(o.seen.dropped.load(Ordering::SeqCst), 1);
+}
+
+/// The device cannot be opened again: the stream ends with the event that broke it, never a silent downgrade, and
+/// its `Process` is dropped once, at the close.
+#[test]
+fn a_refused_reopen_ends_with_the_original_event() {
+    let world = World::new();
+    let o = open(&world, DeviceChoice::Default, recreate(AfterLoss::Continue));
+    world.refuse_opens.store(true, Ordering::Release);
+    world.set_rate("a", 44_100);
+    until("the end", || o.stream.is_stopped());
+    assert_eq!(o.stream.ended_by(), Some(Event::ResetRequest(id("a"))));
+    assert_eq!(o.stream.grant().generation, 0);
+    assert_eq!(
+        o.seen.dropped.load(Ordering::SeqCst),
+        0,
+        "kept until the close"
+    );
+    o.stream.close();
+    assert_eq!(o.seen.dropped.load(Ordering::SeqCst), 1);
+}
+
+/// One dead cpal stream may report more than once. The second report is about a stream already replaced and opens
+/// nothing. (`--cfg mutant_cpal_stale_error_kept` fails it.)
+#[test]
+fn two_errors_from_one_dead_stream_recreate_once() {
+    let world = World::new();
+    let o = open(&world, DeviceChoice::Default, recreate(AfterLoss::Continue));
+    for d in world
+        .devices
+        .lock()
+        .unwrap()
+        .iter_mut()
+        .filter(|d| d.0 == "a")
+    {
+        d.1 = 44_100;
+    }
+    world.end(cpal::ErrorKind::DeviceNotAvailable, 2, |l| l.device == "a");
+    let (_, rate, generation, _) = regranted(&o);
+    assert_eq!((rate, generation), (44_100, 1));
+    plays_on(&o);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(o.stream.grant().generation, 1, "opened again once");
+    assert_eq!(world.opens.load(Ordering::SeqCst), 2);
+    o.stream.close();
+}
+
+/// A stream the app paused stays paused on its new device, and its resume starts it there.
+/// (`--cfg mutant_cpal_reopen_unpauses` fails it.)
+#[test]
+fn a_paused_stream_stays_paused_on_its_new_device() {
+    let world = World::new();
+    let o = open(&world, DeviceChoice::Default, recreate(AfterLoss::Continue));
+    assert_eq!(o.stream.pause(), Ok(()));
+    rests(&o);
+    world.set_rate("a", 96_000);
+    let (_, rate, generation, _) = regranted(&o);
+    assert_eq!((rate, generation), (96_000, 1));
+    rests(&o);
+    // The device itself rests, not only the app's process: no call reaches the stream at all.
+    let device_calls = || {
+        let c = o.stream.counters().read();
+        c.callbacks + c.primes
+    };
+    let at = device_calls();
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(device_calls(), at, "the new device was not started");
+    assert_eq!(o.stream.resume(), Ok(()));
+    plays_on(&o);
+    o.stream.close();
+}
