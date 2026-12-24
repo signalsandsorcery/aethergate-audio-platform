@@ -7,16 +7,21 @@
 //! id (`DeviceNotAvailable`) and leaves those on the default handle playing (the system's stream routing, measured on
 //! a real Windows device); a device whose rate changes ends its streams while it stays listed; an unplugged device
 //! ends them and leaves the list.
+//!
+//! In its other mode ([`World::moving`]) it does what cpal's CoreAudio host does: the system moves the streams on the
+//! default handle to the new default and they play on; a stream opened by id is paused and told when its device's rate
+//! changes, and ended when the device goes away; an open writes the rate to the device.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use aethergate::contract::{self, Bench, Expect};
 use aethergate::{
-    AfterLoss, CLOCK_RESET, Change, DISCONTINUITY, DeviceChoice, DeviceId, Direction, Event,
-    EventSink, Granted, Host, Io, OnChange, OpenRequest, Process, RoleReport, Stream, ThreadClass,
-    Want,
+    AfterLoss, CLOCK_RESET, Change, Configure, DISCONTINUITY, DeviceChoice, DeviceId, Direction,
+    Event, EventSink, Granted, Host, Io, OnChange, OpenRequest, Process, RoleReport, Stream,
+    ThreadClass, Want,
 };
 use aethergate_cpal::CpalHost;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -29,7 +34,9 @@ type OnError = Box<dyn FnMut(cpal::Error) + Send>;
 
 /// One live scripted stream, as the world sees it.
 struct Live {
-    device: String,
+    /// Where it is heard now.
+    device: Arc<Mutex<String>>,
+    playing: Arc<AtomicBool>,
     via_default: bool,
     dead: Arc<AtomicBool>,
     on_error: OnError,
@@ -43,6 +50,12 @@ struct World {
     live: Mutex<Vec<Live>>,
     refuse_opens: AtomicBool,
     opens: AtomicU64,
+    /// The system moves the default handle by itself, and an open writes the device's rate.
+    moves_itself: AtomicBool,
+    /// Every start of a stream opened by id is followed by a notice of a new rate, which is the old one.
+    echoes: AtomicBool,
+    /// The devices that sound came out of.
+    heard: Mutex<BTreeSet<String>>,
 }
 
 impl World {
@@ -51,6 +64,40 @@ impl World {
         *w.devices.lock().unwrap() = vec![("a".into(), 48_000, true), ("b".into(), 48_000, true)];
         *w.default.lock().unwrap() = "a".into();
         Arc::new(w)
+    }
+
+    fn moving() -> Arc<World> {
+        let w = World::new();
+        w.moves_itself.store(true, Ordering::Release);
+        w
+    }
+
+    fn moves_itself(&self) -> bool {
+        self.moves_itself.load(Ordering::Acquire)
+    }
+
+    fn was_heard(&self, id: &str) -> bool {
+        self.heard.lock().unwrap().contains(id)
+    }
+
+    /// cpal's CoreAudio host pauses a stream opened by id, and says so, when its device's rate was set.
+    fn rate_notice(&self, id: &str) {
+        for l in self.live.lock().unwrap().iter_mut() {
+            if !l.via_default && *l.device.lock().unwrap() == id {
+                l.playing.store(false, Ordering::Release);
+                (l.on_error)(cpal::Error::new(cpal::ErrorKind::StreamInvalidated));
+            }
+        }
+    }
+
+    /// The device leaves the list; the default stays as it is for now.
+    fn leave(&self, id: &str) {
+        for d in self.devices.lock().unwrap().iter_mut() {
+            d.2 &= d.0 != id;
+        }
+        self.end(cpal::ErrorKind::DeviceNotAvailable, 1, |l| {
+            *l.device.lock().unwrap() == id && !(l.via_default && self.moves_itself())
+        });
     }
 
     /// End every live stream `which` picks, with `kind`, the way cpal's stream thread does: it reports and stops.
@@ -74,20 +121,34 @@ impl World {
         {
             d.1 = rate;
         }
-        self.end(cpal::ErrorKind::DeviceNotAvailable, 1, |l| l.device == id);
+        if self.moves_itself() {
+            return self.rate_notice(id);
+        }
+        self.end(cpal::ErrorKind::DeviceNotAvailable, 1, |l| {
+            *l.device.lock().unwrap() == id
+        });
     }
 
     /// The device's format changes in the system's settings (its rate stays): the streams opened on it by id are
     /// invalidated; those on the default-device handle play on.
     fn change_format(&self, id: &str) {
         self.end(cpal::ErrorKind::DeviceNotAvailable, 1, |l| {
-            l.device == id && !l.via_default
+            *l.device.lock().unwrap() == id && !l.via_default
         });
     }
 
     /// The system default moves; both devices stay.
     fn move_default(&self, to: &str) {
         *self.default.lock().unwrap() = to.into();
+        if self.moves_itself() {
+            for l in self.live.lock().unwrap().iter_mut() {
+                if l.via_default {
+                    *l.device.lock().unwrap() = to.into();
+                    (l.on_error)(cpal::Error::new(cpal::ErrorKind::DeviceChanged));
+                }
+            }
+            return;
+        }
         self.end(cpal::ErrorKind::StreamInvalidated, 1, |l| l.via_default);
     }
 
@@ -108,7 +169,7 @@ impl World {
             }
         }
         self.end(cpal::ErrorKind::DeviceNotAvailable, 1, |l| {
-            l.device == id || l.via_default
+            *l.device.lock().unwrap() == id || l.via_default
         });
     }
 
@@ -116,10 +177,7 @@ impl World {
     fn unplug_late(&self, id: &str, to: &str, after: Duration) {
         self.move_default(to);
         std::thread::sleep(after);
-        for d in self.devices.lock().unwrap().iter_mut() {
-            d.2 &= d.0 != id;
-        }
-        self.end(cpal::ErrorKind::DeviceNotAvailable, 1, |l| l.device == id);
+        self.leave(id);
     }
 }
 
@@ -160,6 +218,7 @@ struct SimStream {
     exit: Arc<AtomicBool>,
     dead: Arc<AtomicBool>,
     world: Arc<World>,
+    by_id: bool,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -286,13 +345,28 @@ impl DeviceTrait for Sim {
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
         );
+        if self.world.moves_itself() {
+            // What cpal does there at every open.
+            let mut devices = self.world.devices.lock().unwrap();
+            let on = devices.iter_mut().find(|d| d.0 == self.id);
+            let written = on.is_some_and(|d| {
+                std::mem::replace(&mut d.1, config.sample_rate) != config.sample_rate
+            });
+            drop(devices);
+            if written {
+                self.world.rate_notice(&self.id);
+            }
+        }
+        let device = Arc::new(Mutex::new(self.id.clone()));
         self.world.live.lock().unwrap().push(Live {
-            device: self.id.clone(),
+            device: device.clone(),
+            playing: playing.clone(),
             via_default: self.via_default,
             dead: dead.clone(),
             on_error: Box::new(on_error),
         });
         let (plays, ended, died) = (playing.clone(), exit.clone(), dead.clone());
+        let world = self.world.clone();
         let period = Duration::from_secs_f64(f64::from(frames) / f64::from(config.sample_rate));
         let thread = std::thread::spawn(move || {
             let mut buffer = vec![0.0f32; frames as usize * 2];
@@ -308,6 +382,10 @@ impl DeviceTrait for Sim {
                     let mut data =
                         unsafe { cpal::Data::from_parts(data, len, cpal::SampleFormat::F32) };
                     call(&mut data, &info);
+                    if buffer.iter().any(|s| *s != 0.0) {
+                        let on = device.lock().unwrap().clone();
+                        world.heard.lock().unwrap().insert(on);
+                    }
                 }
                 std::thread::sleep(period);
             }
@@ -317,6 +395,7 @@ impl DeviceTrait for Sim {
             exit,
             dead,
             world: self.world.clone(),
+            by_id: !self.via_default,
             thread: Some(thread),
         })
     }
@@ -325,6 +404,17 @@ impl DeviceTrait for Sim {
 impl StreamTrait for SimStream {
     fn play(&self) -> Result<(), cpal::Error> {
         self.playing.store(true, Ordering::Release);
+        if self.by_id && self.world.echoes.load(Ordering::Acquire) {
+            let (world, dead) = (self.world.clone(), self.dead.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(60));
+                let mut live = world.live.lock().unwrap();
+                if let Some(l) = live.iter_mut().find(|l| Arc::ptr_eq(&l.dead, &dead)) {
+                    l.playing.store(false, Ordering::Release);
+                    (l.on_error)(cpal::Error::new(cpal::ErrorKind::StreamInvalidated));
+                }
+            });
+        }
         Ok(())
     }
     fn pause(&self) -> Result<(), cpal::Error> {
@@ -352,15 +442,20 @@ impl Drop for SimStream {
 }
 
 fn host(world: &Arc<World>) -> CpalHost {
-    let world = world.clone();
-    CpalHost::from_factory(move || {
+    let (world, moves_itself) = (world.clone(), world.moves_itself());
+    let host = CpalHost::from_factory(move || {
         cpal::platform::CustomHost::from_host(Sim {
             world: world.clone(),
             id: String::new(),
             via_default: false,
         })
         .into()
-    })
+    });
+    if moves_itself {
+        host.default_moves_by_itself()
+    } else {
+        host
+    }
 }
 
 /// What the process saw.
@@ -393,7 +488,7 @@ impl Process for Rec {
                 .store(u64::from(io.time.flags), Ordering::SeqCst);
         }
         self.0.calls.fetch_add(1, Ordering::SeqCst);
-        io.output.fill(0.0);
+        io.output.fill(0.25);
     }
 }
 
@@ -426,13 +521,15 @@ struct Opened {
 }
 
 fn open(world: &Arc<World>, device: DeviceChoice, on_change: OnChange) -> Opened {
+    open_with(world, request(device, on_change))
+}
+
+fn open_with(world: &Arc<World>, request: OpenRequest) -> Opened {
     let host = host(world);
     let (sink, events) = EventSink::channel(64);
     let watch = host.watch(sink).unwrap();
     let seen = Arc::new(Seen::default());
-    let stream = host
-        .open(&request(device, on_change), Box::new(Rec(seen.clone())))
-        .unwrap();
+    let stream = host.open(&request, Box::new(Rec(seen.clone()))).unwrap();
     until("the first calls", || seen.calls.load(Ordering::SeqCst) >= 3);
     Opened {
         stream,
@@ -731,7 +828,9 @@ fn two_errors_from_one_dead_stream_recreate_once() {
     {
         d.1 = 44_100;
     }
-    world.end(cpal::ErrorKind::DeviceNotAvailable, 2, |l| l.device == "a");
+    world.end(cpal::ErrorKind::DeviceNotAvailable, 2, |l| {
+        *l.device.lock().unwrap() == "a"
+    });
     let (_, rate, generation, _) = regranted(&o);
     assert_eq!((rate, generation), (44_100, 1));
     plays_on(&o);
@@ -766,6 +865,161 @@ fn a_paused_stream_stays_paused_on_its_new_device() {
     o.stream.close();
 }
 
+/// Headphones are pulled out on a system that moves the default handle by itself, with the notices in every order. A stream
+/// that is to be held is not heard on the speakers, not even for a moment, until the app releases it.
+/// (`--cfg mutant_cpal_follows_the_handle` and `--cfg mutant_cpal_moves_at_once` fail it.)
+#[test]
+fn pulled_out_headphones_are_never_heard_on_speakers_the_system_moves_to() {
+    type Order = fn(&World);
+    let orders: [(&str, Order); 4] = [
+        ("at once", |w| w.unplug("a")),
+        ("the default first", |w| {
+            w.unplug_late("a", "b", Duration::from_millis(120));
+        }),
+        ("the device first", |w| {
+            w.leave("a");
+            std::thread::sleep(Duration::from_millis(120));
+            w.move_default("b");
+        }),
+        ("no default in between", |w| {
+            *w.default.lock().unwrap() = String::new();
+            std::thread::sleep(Duration::from_millis(250));
+            w.leave("a");
+            std::thread::sleep(Duration::from_millis(250));
+            w.move_default("b");
+        }),
+    ];
+    for (order, pull_out) in orders {
+        let world = World::moving();
+        let o = open(&world, DeviceChoice::Default, recreate(AfterLoss::Hold));
+        until("sound", || world.was_heard("a"));
+        pull_out(&world);
+        let (on, _, generation, cause) = regranted(&o);
+        assert_eq!((on, generation), (id("b"), 1), "{order}");
+        assert_eq!(cause, Event::Lost(id("a")), "{order}");
+        assert!(o.stream.is_held(), "{order}");
+        rests(&o);
+        assert!(!world.was_heard("b"), "{order}: heard on the speakers");
+        o.stream.release_hold();
+        plays_on(&o);
+        until("sound on the new device", || world.was_heard("b"));
+        o.stream.close();
+    }
+}
+
+/// The device goes away, and the system names the next default only later. (`--cfg mutant_cpal_default_not_awaited` fails
+/// it.)
+#[test]
+fn a_lost_device_waits_for_the_next_default() {
+    for world in [World::new(), World::moving()] {
+        let o = open(&world, DeviceChoice::Default, recreate(AfterLoss::Hold));
+        world.leave("a");
+        std::thread::sleep(Duration::from_millis(400));
+        world.move_default("b");
+        let (on, _, _, cause) = regranted(&o);
+        assert_eq!((on, cause), (id("b"), Event::Lost(id("a"))));
+        assert!(o.stream.is_held());
+        o.stream.close();
+    }
+}
+
+/// Without another device there is nothing to wait for: the stream ends as lost.
+#[test]
+fn a_lost_device_with_no_other_ends_the_stream() {
+    let world = World::moving();
+    let o = open(&world, DeviceChoice::Default, recreate(AfterLoss::Hold));
+    world.leave("a");
+    until("the end", || o.stream.is_stopped());
+    assert_eq!(o.stream.ended_by(), Some(Event::Lost(id("a"))));
+    o.stream.close();
+}
+
+/// A default moved by hand is followed there too. A stream that is not to be held stays on the handle, and the system moves
+/// it.
+#[test]
+fn a_default_the_system_moves_by_hand_is_followed() {
+    for after in [AfterLoss::Hold, AfterLoss::Continue] {
+        let world = World::moving();
+        let o = open(&world, DeviceChoice::Default, recreate(after));
+        let by_id = world.live.lock().unwrap().iter().all(|l| !l.via_default);
+        assert_eq!(by_id, after == AfterLoss::Hold);
+        world.move_default("b");
+        let (on, _, _, cause) = regranted(&o);
+        let direction = Direction::Output;
+        assert_eq!((on, cause), (id("b"), Event::DefaultChanged { direction }));
+        assert!(!o.stream.is_held());
+        plays_on(&o);
+        until("sound on the new device", || world.was_heard("b"));
+        o.stream.close();
+    }
+}
+
+/// A stream opened by id is told of a new rate and opened again with it. If the rate is the one it has, it only goes on.
+/// (`--cfg mutant_cpal_same_rate_reopened` fails it.)
+#[test]
+fn a_notice_of_the_same_rate_opens_nothing() {
+    let world = World::moving();
+    let o = open(&world, DeviceChoice::Default, recreate(AfterLoss::Hold));
+    world.set_rate("a", 48_000);
+    plays_on(&o);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(world.opens.load(Ordering::SeqCst), 1);
+    world.set_rate("a", 44_100);
+    let (on, rate, generation, cause) = regranted(&o);
+    assert_eq!((on, rate, generation), (id("a"), 44_100, 1));
+    assert_eq!(cause, Event::ResetRequest(id("a")));
+    plays_on(&o);
+    o.stream.close();
+}
+
+/// A device that ends a stream opened by id again and again gets it back on the default handle, and the grant says so.
+/// (`--cfg mutant_cpal_same_grant_for_ever` fails it.)
+#[test]
+fn a_device_that_keeps_ending_a_stream_opened_by_id_gets_it_on_the_handle() {
+    let world = World::moving();
+    world.echoes.store(true, Ordering::Release);
+    let o = open(&world, DeviceChoice::Default, recreate(AfterLoss::Hold));
+    regranted(&o);
+    let why = o.stream.grant().fallback.expect("a reason");
+    assert!(why.contains("for a moment before it is held"), "{why}");
+    let on_handle = world.live.lock().unwrap().iter().all(|l| l.via_default);
+    assert!(on_handle);
+    plays_on(&o);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(o.stream.grant().generation, 1, "and it stays there");
+    plays_on(&o);
+    o.stream.close();
+}
+
+/// Two apps that each want their own rate do not change it back and forth for ever. (`--cfg mutant_cpal_rate_war` fails it.)
+#[test]
+fn another_apps_rate_is_taken_when_it_comes_back_at_once() {
+    let asks = |rate| {
+        let mut r = request(DeviceChoice::Default, recreate(AfterLoss::Hold));
+        (r.rate, r.configure) = (rate, Configure::MayConfigure);
+        r
+    };
+    let world = World::moving();
+    let o = open_with(&world, asks(Want::Prefer(48_000)));
+    world.set_rate("a", 44_100);
+    assert_eq!(regranted(&o).1, 48_000, "its own rate once more");
+    world.set_rate("a", 44_100);
+    assert_eq!(regranted(&o).1, 44_100, "the other app's");
+    let why = o.stream.grant().fallback.expect("a reason");
+    assert!(why.contains("44100 Hz is taken"), "{why}");
+    plays_on(&o);
+    o.stream.close();
+    // A rate that is required is never given up quietly.
+    let world = World::moving();
+    let o = open_with(&world, asks(Want::Require(48_000)));
+    world.set_rate("a", 44_100);
+    assert_eq!(regranted(&o).1, 48_000);
+    world.set_rate("a", 44_100);
+    until("the end", || o.stream.is_stopped());
+    assert_eq!(o.stream.ended_by(), Some(Event::ResetRequest(id("a"))));
+    o.stream.close();
+}
+
 struct WorldBench {
     world: Arc<World>,
     host: CpalHost,
@@ -777,8 +1031,9 @@ impl Bench for WorldBench {
         &self.host
     }
     fn end_while_listed(&self) {
-        self.world
-            .end(cpal::ErrorKind::DeviceNotAvailable, 1, |l| l.device == "a");
+        self.world.end(cpal::ErrorKind::DeviceNotAvailable, 1, |l| {
+            *l.device.lock().unwrap() == "a"
+        });
     }
     fn unplug(&self) {
         self.world.unplug("a");
@@ -800,4 +1055,12 @@ fn the_scripted_contract_holds() {
         }
     };
     contract::all_scripted(bench, &e);
+    let moving = || {
+        let world = World::moving();
+        WorldBench {
+            host: host(&world),
+            world,
+        }
+    };
+    contract::a_held_stream_rests(moving, &e);
 }
