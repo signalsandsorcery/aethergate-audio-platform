@@ -5,14 +5,15 @@
 //!   the change, and it stays after the stream closes.
 //! - **Shared access only.** Another process holding the device exclusively gives [`aethergate::OpenError::Busy`].
 //! - **A device that is lost, or changed by someone else, stops the stream** and posts an event within about a tenth of
-//!   a second. The app decides whether to reopen.
+//!   a second. The app decides whether to reopen, also if it asked for [`aethergate::OnChange::Recreate`]: this crate
+//!   does not recreate streams yet.
 //! - **[`aethergate::Counters::starved`]** counts the device's processor overloads, which any app on the device can cause.
 //! - **An input opens only when the user has already allowed the microphone.** Otherwise the open is refused, with
 //!   [`aethergate::OpenError::PermissionNeeded`] or [`aethergate::OpenError::Denied`]. This crate never shows the system's
 //!   question; the app does. Nothing is ever written to an input device.
 //! - **An input says what it lost:** [`aethergate::IoTime::lost_frames`] is the device's own count. One that stops being
 //!   called is lost after a second.
-//! - **Not yet:** choosing the buffer size, workgroups.
+//! - **Not yet:** recreating a stream, choosing the buffer size, workgroups.
 //!
 //! The logic is portable and tested on a simulated device. `CoreAudioHost::new`, the real one, exists on macOS only.
 //! With the `simulator` feature (off by default, for tests only), its `simulator` module scripts devices behind

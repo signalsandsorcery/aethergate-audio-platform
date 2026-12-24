@@ -1094,3 +1094,98 @@ fn coreaudio_is_loaded_only_when_a_device_is_asked_for() {
     let _host = CoreAudioHost::new();
     assert!(!crate::sys::coreaudio_is_loaded());
 }
+
+/// The simulated devices, as the contract's scripted checks drive them: the default one in a direction, and another
+/// that takes its place.
+struct SimBench {
+    fake: Fake,
+    host: CoreAudioHost,
+    dir: Direction,
+    other: SimId,
+}
+
+impl SimBench {
+    fn new(dir: Direction) -> SimBench {
+        let fake = Fake::new();
+        let other = fake.sim.add(if dir == Direction::Input {
+            SimDevice::input("sim-8", "Simulated headset", 1)
+        } else {
+            SimDevice::output("sim-8", "Simulated headphones", 2)
+        });
+        let host = fake.host();
+        SimBench {
+            fake,
+            host,
+            dir,
+            other,
+        }
+    }
+
+    fn first(&self) -> SimId {
+        if self.dir == Direction::Input {
+            self.fake.mic
+        } else {
+            self.fake.speakers
+        }
+    }
+}
+
+impl contract::Bench for SimBench {
+    type Host = CoreAudioHost;
+    fn host(&self) -> &CoreAudioHost {
+        &self.host
+    }
+    fn end_while_listed(&self) {
+        self.fake.sim.edit(self.first(), |d| d.rate = 44_100);
+    }
+    fn unplug(&self) {
+        self.fake.sim.unplug(self.first());
+        self.fake.sim.set_default(self.dir, Some(self.other));
+    }
+    fn starts(&self) -> Option<u64> {
+        let calls = self.fake.sim.calls();
+        let starts = calls.iter().filter(|c| matches!(c, SimCall::Start(_)));
+        Some(starts.count() as u64)
+    }
+}
+
+/// The contract's scripted check that a backend passes without [`OnChange::Recreate`]. When this one recreates its
+/// streams, this becomes `contract::all_scripted`.
+#[test]
+fn a_broken_stream_says_why_as_the_contract_asks() {
+    for (dir, channels) in [(Direction::Output, 3), (Direction::Input, 2)] {
+        let expect = Expect::new(DeviceChoice::Default, dir, 22_050, channels, 512);
+        contract::a_broken_stream_says_why(|| SimBench::new(dir), &expect);
+    }
+}
+
+/// This backend does not recreate streams yet. One that asks for it stops like any other and says why, so the app
+/// can open it again; it never plays on, or records, on a device that nobody chose.
+#[test]
+fn a_stream_that_asks_to_be_recreated_stops() {
+    for unplugged in [false, true] {
+        let bench = SimBench::new(Direction::Output);
+        let mut request = output();
+        request.on_change = OnChange::recreate();
+        let stream = bench.host.open(&request, numbered()).unwrap();
+        let before = contract::Bench::starts(&bench);
+        match unplugged {
+            true => contract::Bench::unplug(&bench),
+            false => contract::Bench::end_while_listed(&bench),
+        }
+        wait("the end of the stream", || stream.is_stopped());
+        let id = DeviceId(SPEAKERS.into());
+        let why = match unplugged {
+            true => Event::Lost(id),
+            false => Event::Changed {
+                id,
+                what: Change::Rate(44_100),
+            },
+        };
+        assert_eq!(stream.ended_by(), Some(why));
+        assert!(!stream.is_held(), "nothing waits to be released");
+        thread::sleep(Duration::from_millis(250));
+        assert_eq!(contract::Bench::starts(&bench), before, "started again");
+        stream.close();
+    }
+}
