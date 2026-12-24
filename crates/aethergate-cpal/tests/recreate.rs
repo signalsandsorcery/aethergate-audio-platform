@@ -3,8 +3,10 @@
 //! tested there; these tests are about what this backend reports to it and how it stops, opens and starts a device.
 //!
 //! The scripted host does what cpal's WASAPI host does: a stream opened through the default-device handle is ended
-//! (`StreamInvalidated`) as soon as the default moves; a device whose rate changes ends its streams
-//! (`DeviceNotAvailable`) while it stays listed; an unplugged device ends them and leaves the list.
+//! (`StreamInvalidated`) as soon as the default moves; a change of a device's format ends the streams opened on it by
+//! id (`DeviceNotAvailable`) and leaves those on the default handle playing (the system's stream routing, measured on
+//! a real Windows device); a device whose rate changes ends its streams while it stays listed; an unplugged device
+//! ends them and leaves the list.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -72,6 +74,14 @@ impl World {
             d.1 = rate;
         }
         self.end(cpal::ErrorKind::DeviceNotAvailable, 1, |l| l.device == id);
+    }
+
+    /// The device's format changes in the system's settings (its rate stays): the streams opened on it by id are
+    /// invalidated; those on the default-device handle play on.
+    fn change_format(&self, id: &str) {
+        self.end(cpal::ErrorKind::DeviceNotAvailable, 1, |l| {
+            l.device == id && !l.via_default
+        });
     }
 
     /// The system default moves; both devices stay.
@@ -526,15 +536,13 @@ fn a_moved_default_moves_the_stream_and_never_holds() {
     world.move_default("b");
     let (on, _, generation, cause) = regranted(&o);
     assert_eq!((on, generation), (id("b"), 1));
-    // Windows: the stream was opened by id, so nothing ended it and the move itself is the cause.
-    if cfg!(windows) {
-        assert_eq!(
-            cause,
-            Event::DefaultChanged {
-                direction: Direction::Output
-            }
-        );
-    }
+    // The move ended the stream on the default handle, and the move is what the new grant reports as its cause.
+    assert_eq!(
+        cause,
+        Event::DefaultChanged {
+            direction: Direction::Output
+        }
+    );
     plays_on(&o);
     assert!(
         !o.stream.is_held(),
@@ -547,24 +555,61 @@ fn a_moved_default_moves_the_stream_and_never_holds() {
     o.stream.close();
 }
 
-/// Windows: a stream that does not follow the default is left playing where it is when the default moves, as the
-/// contract says. cpal's own default-device handle would end it. (`--cfg mutant_cpal_default_by_handle` fails it.)
-#[cfg(windows)]
+/// A stream that does not follow the default ends when the default moves, with `ResetRequest`: its device is still
+/// there, and opening the default again gives the new one. Nothing is opened for it.
 #[test]
-fn a_stream_that_does_not_follow_is_left_alone_when_the_default_moves() {
+fn a_stream_that_does_not_follow_ends_with_a_reset_request_when_the_default_moves() {
     let world = World::new();
     let o = open(&world, DeviceChoice::Default, OnChange::Stop);
     world.move_default("b");
-    std::thread::sleep(Duration::from_millis(1_200));
-    assert!(!o.stream.is_stopped(), "a Stop stream stays on its device");
-    assert_eq!(o.stream.grant().device, id("a"));
-    plays_on(&o);
+    until("the end", || o.stream.is_stopped());
+    assert_eq!(o.stream.ended_by(), Some(Event::ResetRequest(id("a"))));
     assert_eq!(
         world.opens.load(Ordering::SeqCst),
         1,
         "nothing was opened again"
     );
     o.stream.close();
+}
+
+/// The real device check, a row per stream: the format of the default device is changed while three streams play on
+/// it. A stream on the default, following it or not, plays on through it untouched (the system's stream routing);
+/// a stream opened on the device by id is ended, with `ResetRequest` (or, set to recreate, opened again on it).
+/// (`--cfg mutant_cpal_default_by_id` fails it: the default streams are ended or reopened too.)
+#[test]
+fn a_format_change_leaves_default_streams_playing_and_ends_one_opened_by_id() {
+    let world = World::new();
+    let a = open(&world, DeviceChoice::Default, OnChange::Stop);
+    let b = open(&world, DeviceChoice::Id(id("a")), OnChange::Stop);
+    let c = open(&world, DeviceChoice::Default, recreate(AfterLoss::Hold));
+    let d = open(&world, DeviceChoice::Id(id("a")), recreate(AfterLoss::Hold));
+    assert_eq!(world.opens.load(Ordering::SeqCst), 4);
+    world.change_format("a");
+    until("the stream opened by id ends", || b.stream.is_stopped());
+    assert_eq!(b.stream.ended_by(), Some(Event::ResetRequest(id("a"))));
+    let (on, _, generation, cause) = regranted(&d);
+    assert_eq!(
+        (on, generation, cause),
+        (id("a"), 1, Event::ResetRequest(id("a")))
+    );
+    plays_on(&d);
+    std::thread::sleep(Duration::from_millis(600));
+    for (row, o) in [
+        ("A, Stop on the default", &a),
+        ("C, Recreate on the default", &c),
+    ] {
+        assert!(!o.stream.is_stopped(), "{row}: not ended");
+        assert_eq!(o.stream.grant().generation, 0, "{row}: not opened again");
+        plays_on(o);
+    }
+    assert_eq!(
+        world.opens.load(Ordering::SeqCst),
+        5,
+        "only the recreating stream opened by id was opened again"
+    );
+    for o in [a, b, c, d] {
+        o.stream.close();
+    }
 }
 
 /// The default device is pulled out: the stream is opened on the new default, then held or not as asked.

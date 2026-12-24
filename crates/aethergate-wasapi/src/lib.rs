@@ -10,9 +10,16 @@
 //!   [`aethergate::Counters::input_discontinuities`]; [`aethergate::IoTime::lost_frames`] is the gap in the device
 //!   position. When WASAPI flags a packet's timestamps as unreliable, no gap is computed and the time carries
 //!   [`aethergate::LOST_ESTIMATED`]. A packet flagged silent is delivered as zeros.
-//! - **A lost endpoint stops the stream** with [`aethergate::Event::Lost`]: the endpoint invalidated, any other client
-//!   error, or no packet for a second (five before the first, as some wireless devices are slow to start). The app
-//!   decides whether to reopen.
+//! - **A broken stream ends or is opened again**, as [`aethergate::OnChange`] says. A client invalidated while its
+//!   endpoint is gone from the list, any other client error, or no packet for a second (five before the first, as
+//!   some wireless devices are slow to start) is a lost endpoint, [`aethergate::Event::Lost`]. A client invalidated
+//!   while its endpoint is still listed is a format change, [`aethergate::Event::ResetRequest`]. An
+//!   [`aethergate::OnChange::Recreate`] stream is opened again on the capture thread itself, outside the capture
+//!   loop, by the sequence every backend shares; one on the system default follows the default, which its own
+//!   watch looks at every half second. The privacy setting is read again at every open.
+//! - **A held stream captures nothing.** After a lost default under [`aethergate::AfterLoss::Hold`] the stream is
+//!   open on the new default and not started: that microphone is not captured until
+//!   [`aethergate::Stream::release_hold`].
 //! - **The microphone privacy setting is read first, and nothing is ever asked.** When Windows denies this app the
 //!   microphone, an input open is [`aethergate::OpenError::Denied`] and no capture is started; an access refusal from
 //!   the device itself is the same. Windows never prompts a desktop app, so the app points its user at the privacy
