@@ -307,6 +307,10 @@ pub struct LatencyReport {
     /// and device). Where there is one, from the callback to the speaker is this and [`Self::output_device_frames`].
     /// A device can hold far more than one period: several on Windows.
     ///
+    /// A backend whose device time already lies at the speaker counts the device's own latency in here and leaves
+    /// [`Self::output_device_frames`] empty, so that the sum of the two is right either way. `aethergate-cpal` does so on
+    /// macOS.
+    ///
     /// It can be measured only while the stream runs, so it is not in the grant of the open
     /// ([`crate::Stream::granted`]): [`crate::Stream::grant`] has it once it has settled, within a second, and it does
     /// not change again until a regrant.
