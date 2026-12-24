@@ -7,6 +7,10 @@
   WebKit, which rests after it has caught up. `render_quantum` is unchanged: it makes its time from the frames, and by that
   no call is late. `js/engine-worklet.js` gives the engine's `render` the
   time as a second argument, which an engine can leave out. `WebRunner::counters` gives the counters out.
+- `Granted::device_time`: whether a backend's calls carry `IoTime::device_ns` (`aethergate-cpal`, `aethergate-coreaudio` and
+  `aethergate-wasapi`), and `contract::device_times_are_on_the_hosts_clock`, which a backend's tests call with the host's
+  clock. `RateMeter` and `drift_ppm` measure from those times how far two devices drift apart, such as a microphone and a
+  loudspeaker. Nothing is resampled.
 - `Runner::set_late_period`: the period that `Counters::late` goes by, for a host that learns it after the open.
 - `aethergate-web`: a ready AudioWorklet for an engine compiled to WebAssembly (`js/engine-worklet.js`), and the page's side
   of it (`js/engine.js`): `openEngine`, and `heard()` for the step that is at the loudspeaker now. `StepAnnouncer` finds the

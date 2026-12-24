@@ -394,6 +394,76 @@ pub fn current_matches_an_open<H: Host>(host: &H, e: &Expect) {
     s.close();
 }
 
+/// Records its first calls' device times: each one's time, and the clock when the call began.
+struct Placed {
+    direction: Direction,
+    now_ns: fn() -> u64,
+    seen: Arc<[(AtomicU64, AtomicU64); 16]>,
+    calls: Arc<AtomicU64>,
+}
+
+impl Process for Placed {
+    fn prepare(&mut self, _: &Granted) {}
+    fn process(&mut self, io: &mut Io<'_>) {
+        let n = self.calls.load(Ordering::SeqCst);
+        if let Some((at, now)) = self.seen.get(n as usize) {
+            now.store((self.now_ns)(), Ordering::SeqCst);
+            at.store(io.time.device_ns.unwrap_or(u64::MAX), Ordering::SeqCst);
+            self.calls.store(n + 1, Ordering::SeqCst);
+        }
+        if self.direction != Direction::Input {
+            io.output.fill(0.0);
+        }
+    }
+}
+
+/// Not in [`all`], because this crate reads no clock of the system: a backend's tests give theirs as `now_ns`
+/// (`runecraft_rt::clock`, in nanoseconds). A call's [`crate::IoTime::device_ns`] is on it and on the right side of the
+/// call: an output's first frame is heard after it, an input's was captured before it, neither by more than two seconds;
+/// and it never goes back. A backend that does not grant [`Granted::device_time`] gives none.
+pub fn device_times_are_on_the_hosts_clock<H: Host>(host: &H, e: &Expect, now_ns: fn() -> u64) {
+    /// Two readings of the clock in one call are this close, at the worst.
+    const READING_NS: u64 = 5_000_000;
+    const FAR_NS: u64 = 2_000_000_000;
+    let name = host.name();
+    let seen: Arc<[(AtomicU64, AtomicU64); 16]> = Arc::default();
+    let calls = Arc::new(AtomicU64::new(0));
+    let p = Placed {
+        direction: e.direction,
+        now_ns,
+        seen: seen.clone(),
+        calls: calls.clone(),
+    };
+    let s = open_ok(host, &e.request(), Box::new(p));
+    wait_for(e, "sixteen calls", || {
+        calls.load(Ordering::SeqCst) == seen.len() as u64
+    });
+    let granted = s.granted().device_time;
+    s.close();
+    let mut last = 0;
+    for (at, now) in seen.iter() {
+        let (at, now) = (at.load(Ordering::SeqCst), now.load(Ordering::SeqCst));
+        if at == u64::MAX {
+            continue;
+        }
+        assert!(granted, "{name}: a device time that was not granted");
+        let (early, late) = match e.direction {
+            Direction::Input => (FAR_NS, READING_NS),
+            _ => (READING_NS, FAR_NS),
+        };
+        assert!(
+            at + early >= now && at <= now + late,
+            "{name}: a device time on the host's clock, on its side of the call: {at} at {now}"
+        );
+        assert!(at >= last, "{name}: device times go back: {last}, {at}");
+        last = at;
+    }
+    assert!(
+        !granted || last > 0,
+        "{name}: device times were granted and none came"
+    );
+}
+
 /// A backend's scripted device, for the checks no real device can be asked for: [`Host`] has no call that breaks a
 /// stream. Each check takes a fresh bench, with at least two devices of the direction under test; the stream opened on
 /// [`DeviceChoice::Default`] runs on the first default.

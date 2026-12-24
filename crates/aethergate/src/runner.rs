@@ -759,6 +759,7 @@ mod tests {
             server_mediated: None,
             clock_domain: None,
             capture_time: false,
+            device_time: false,
             shared_cycle: None,
             generation: 0,
         }

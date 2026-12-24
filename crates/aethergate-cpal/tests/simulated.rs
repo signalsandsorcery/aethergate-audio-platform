@@ -234,6 +234,11 @@ fn the_simulated_device_keeps_the_contract() {
             &Expect::new(DeviceChoice::Default, Direction::Output, 7, 64, 256),
         );
     }
+    let (host, _) = sim();
+    let e = Expect::new(DeviceChoice::Default, Direction::Output, 7, 64, 256);
+    contract::device_times_are_on_the_hosts_clock(&host, &e, || {
+        runecraft_rt::clock::ticks_to_ns(runecraft_rt::clock::host_ticks())
+    });
 }
 
 /// The driver's word on when a call is heard reaches the process, on the host's clock, though the driver's own clock is

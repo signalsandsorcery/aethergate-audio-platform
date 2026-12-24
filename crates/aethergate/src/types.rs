@@ -395,6 +395,9 @@ pub struct Granted {
     /// monotonic clock, as the device reports it (for a call the device gives no time for, when the call began).
     /// `false`: the backend cannot say, and `host_ns` may be when the call began.
     pub capture_time: bool,
+    /// Calls carry [`IoTime::device_ns`], when their first frame is at the device (all but a call the device gives no
+    /// time for). `false`: it is always `None`.
+    pub device_time: bool,
     /// `Some(true)` when an input and an output stream on this one device are called in the same IO cycle, on the
     /// device's one IO thread, one after the other, so they share one rate, one period and one time budget; `None`
     /// when not known (separate streams, each with its own cycle).
@@ -433,6 +436,7 @@ impl Granted {
             server_mediated: None,
             clock_domain: None,
             capture_time: false,
+            device_time: false,
             shared_cycle: None,
             generation: 0,
         }
@@ -461,6 +465,10 @@ pub struct IoTime {
     ///
     /// CoreAudio's time leaves the device's own latency out ([`Granted::latency`]). Other systems may count some of it
     /// in, so compare times of one device, not of two.
+    ///
+    /// On Windows, cpal's time for an output is the sound that is waiting in the stream's buffer plus the latency that
+    /// the system names for the stream. Many drivers name 0, so what the driver and the converter add themselves is not
+    /// in it. Only a recording of the output through a cable or a microphone shows that part.
     pub device_ns: Option<u64>,
     /// Input frames lost since the previous call.
     pub lost_frames: u64,

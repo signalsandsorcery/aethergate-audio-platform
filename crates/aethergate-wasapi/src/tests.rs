@@ -307,6 +307,35 @@ fn the_generic_contract_holds() {
     contract::all(&host, &e);
 }
 
+/// A call's device time is the packet's own capture time, not when it was read.
+#[test]
+fn a_packets_first_frame_is_placed_when_it_was_captured() {
+    /// Counts the calls whose device time is not the simulated packet's, which is its position's.
+    struct Placed(Arc<AtomicU64>, Arc<AtomicU64>, u64);
+    impl Process for Placed {
+        fn prepare(&mut self, g: &Granted) {
+            self.2 = u64::from(g.rate);
+        }
+        fn process(&mut self, io: &mut Io<'_>) {
+            let captured = io.time.device_frame * 10_000_000 / self.2 * 100;
+            self.0.fetch_add(
+                u64::from(io.time.device_ns != Some(captured)),
+                Ordering::SeqCst,
+            );
+            self.1.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let host = HostOf::new(Sim::new());
+    let (wrong, calls) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let s = host
+        .open(&input(), Box::new(Placed(wrong.clone(), calls.clone(), 1)))
+        .unwrap();
+    assert!(s.granted().device_time);
+    until("ten calls", || calls.load(Ordering::SeqCst) >= 10);
+    s.close();
+    assert_eq!(wrong.load(Ordering::SeqCst), 0);
+}
+
 /// The simulated endpoints, as the contract's scripted checks drive them.
 struct SimBench {
     sim: Sim,

@@ -70,6 +70,7 @@ pub(crate) fn grant_of(plan: &Plan, buffer_frames: u32, role: RoleReport) -> Gra
     granted.latency.buffer_frames = Some(buffer_frames);
     granted.latency.input_device_frames = Some(plan.period_frames);
     granted.server_mediated = Some(true);
+    granted.device_time = true;
     // A shared-mode capture client runs on its own engine period, never in one IO cycle with an output.
     granted.shared_cycle = Some(false);
     granted

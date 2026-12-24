@@ -1075,6 +1075,7 @@ fn grant_of(id: &DeviceId, direction: Direction, plan: &Plan) -> Granted {
     );
     granted.fallback = plan.fallback.clone();
     granted.role = RoleReport::Pending;
+    granted.device_time = true;
     granted.latency.buffer_frames = Some(plan.period);
     granted
 }

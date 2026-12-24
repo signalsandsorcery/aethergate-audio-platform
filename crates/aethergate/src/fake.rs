@@ -238,6 +238,7 @@ fn grant(script: &Script, req: &OpenRequest) -> Result<Granted, OpenError> {
         server_mediated: Some(false),
         clock_domain: None,
         capture_time: false,
+        device_time: false,
         shared_cycle: None,
         generation: 0,
     })
@@ -679,6 +680,7 @@ impl Offline {
             server_mediated: Some(false),
             clock_domain: None,
             capture_time: false,
+            device_time: false,
             shared_cycle: None,
             generation: 0,
         };
