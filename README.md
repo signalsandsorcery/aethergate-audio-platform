@@ -9,7 +9,7 @@ Aethergate is the component that connects an engine to real audio hardware (and 
 components its apps are built from. It works on its own in your application.
 
 **Status: early code.** The portable device interface, the simulated devices, output on macOS, Linux and Windows, and input on
-macOS, Windows and Linux are here; input on Linux has not been tried on a real microphone. Version 0.1.0 of the crates is on crates.io, and names may still change.
+macOS, Windows and Linux are here; input on Linux has not been tried on a real microphone. Version 0.2.0 of the crates is on crates.io, and names may still change.
 
 **Documentation:** [signalsandsorcery.com/components/aethergate-audio-platform](https://signalsandsorcery.com/components/aethergate-audio-platform/) · [all components](https://signalsandsorcery.com/components/) · [for agents](https://signalsandsorcery.com/#for-agents) · [llms.txt](https://signalsandsorcery.com/llms.txt)
 
