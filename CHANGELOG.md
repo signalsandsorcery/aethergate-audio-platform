@@ -78,9 +78,10 @@
   `CpalHost::from_factory`.
 - `aethergate-cpal`: an `OnChange::Recreate` stream on the system default follows the default when it moves, which
   it also looks at every 500 ms. The default is still opened through cpal's default-device handle, which on Windows
-  keeps the stream playing through a change of the device's format (a stream opened by id ends there). A default move
-  ends a stream on the handle: an `OnChange::Stop` stream now ends with `Event::ResetRequest` (it was `Event::Lost`;
-  its device is still there).
+  keeps the stream playing through a change of the device's format (a stream opened by id ends there). On Windows a
+  default move ends a stream on the handle: an `OnChange::Stop` stream now ends with `Event::ResetRequest` (it was
+  `Event::Lost`; its device is still there). A limit on macOS: the system itself moves an output on the handle to the
+  new default, so an `OnChange::Stop` stream plays on there, and one that is to be held can be heard until the next look.
 - `aethergate-wasapi` recreates: an `OnChange::Recreate` input whose client was invalidated while its endpoint is
   still listed (a format change) is opened again on it, and one on the system default follows the default when it
   moves or its endpoint is lost. The capture thread does it itself, outside the capture loop, which gains two flag
