@@ -69,10 +69,10 @@ use std::time::{Duration, Instant};
 
 use aethergate::runner::{Reopen, Runner, RunnerControl, Standing, recreate_or_break};
 use aethergate::{
-    Change, Configure, Counters, DISCONTINUITY, DeviceChoice, DeviceId, DeviceInfo, DeviceSettings,
-    Direction, Event, EventSink, Granted, Host, HostError, IoTime, LOST_ESTIMATED, Mode, OnChange,
-    OpenError, OpenRequest, Process, RoleReport, SampleFormat, Stream, ThreadClass, Transport,
-    Want, Watch,
+    AfterLoss, Change, Configure, Counters, DISCONTINUITY, DeviceChoice, DeviceId, DeviceInfo,
+    DeviceSettings, Direction, Event, EventSink, Granted, Host, HostError, IoTime, LOST_ESTIMATED,
+    Mode, OnChange, OpenError, OpenRequest, Process, RoleReport, SampleFormat, Stream, ThreadClass,
+    Transport, Want, Watch,
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SizedSample};
@@ -98,6 +98,10 @@ const WARM_CALLS: u64 = 16;
 pub const CLOSE_WAIT: Duration = Duration::from_secs(2);
 /// How often the owner thread looks after its stream.
 const OWNER_STEP: Duration = Duration::from_millis(50);
+/// How long a device that is no longer the default is given to leave the list, before its stream is taken to have been
+/// moved and not to have lost it. A stream that is to be held after a loss is silent for this much longer when the
+/// default moves. The system promises no time, so this is a judgement.
+const LEAVES_WITHIN: Duration = Duration::from_millis(200);
 
 /// The scratch holds this many periods, so a backend that delivers more than one period per call needs no split
 /// beyond the runner's.
@@ -1502,6 +1506,34 @@ impl Host for CpalHost {
                     restarted: false,
                 });
                 let dev = || device.lock().unwrap_or_else(PoisonError::into_inner);
+                // Whether the device, no longer the default, leaves the list within `LEAVES_WITHIN`. A device that is
+                // pulled out leaves the list and hands on the default in no fixed order, and a stream that is to be
+                // held after a loss must not play from the speakers because the default moved first. Only such a stream
+                // waits. (`--cfg mutant_cpal_moves_at_once` never waits: the late-unplug test fails.)
+                let holds = matches!(
+                    req.on_change,
+                    OnChange::Recreate {
+                        after_lost_default: AfterLoss::Hold
+                    }
+                );
+                let leaves_late = || {
+                    let since = Instant::now();
+                    loop {
+                        match dev().standing() {
+                            Standing::Gone => return true,
+                            Standing::Default => return false,
+                            Standing::Other => {}
+                        }
+                        if !holds
+                            || cfg!(mutant_cpal_moves_at_once)
+                            || since.elapsed() >= LEAVES_WITHIN
+                            || closing2.load(Ordering::Acquire)
+                        {
+                            return false;
+                        }
+                        std::thread::sleep(OWNER_STEP);
+                    }
+                };
                 // Until `close` (or the handle's drop): then the cpal stream is dropped here, which returns only after
                 // its callback in flight. Meanwhile this thread is the stream's control thread: it pauses and resumes
                 // the device, decides what a broken stream becomes, follows the default, finds a device that stopped
@@ -1533,6 +1565,7 @@ impl Host for CpalHost {
                             // The cpal stream is dead. Still listed: its settings changed under it, so it is opened
                             // again. Gone: lost. Read from the system now, never from an earlier notice.
                             let event = {
+                                let leaves = follows && !lost && leaves_late();
                                 let mut d = dev();
                                 // `--cfg mutant_cpal_stale_error_kept` acts on a report from a stream already
                                 // replaced: tests/recreate.rs's two-errors test fails.
@@ -1543,6 +1576,7 @@ impl Host for CpalHost {
                                 // `--cfg mutant_cpal_broke_always_lost` never asks: a rate change reads as a loss.
                                 let standing = d.standing();
                                 if lost
+                                    || leaves
                                     || cfg!(mutant_cpal_broke_always_lost)
                                     || standing == Standing::Gone
                                 {
@@ -1575,12 +1609,12 @@ impl Host for CpalHost {
                         let now = dev().default_now();
                         if let Some(now) = now {
                             if now != default_seen {
-                                recreate_or_break(
-                                    &control,
-                                    &device,
-                                    &req,
-                                    Event::DefaultChanged { direction },
-                                );
+                                let old = dev().on.clone();
+                                let event = match leaves_late() {
+                                    true => Event::Lost(old),
+                                    false => Event::DefaultChanged { direction },
+                                };
+                                recreate_or_break(&control, &device, &req, event);
                             }
                             default_seen = now;
                         }

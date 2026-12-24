@@ -420,7 +420,8 @@ impl Process for Placed {
 /// Not in [`all`], because this crate reads no clock of the system: a backend's tests give theirs as `now_ns`
 /// (`runecraft_rt::clock`, in nanoseconds). A call's [`crate::IoTime::device_ns`] is on it and on the right side of the
 /// call: an output's first frame is heard after it, an input's was captured before it, neither by more than two seconds;
-/// and it never goes back. A backend that does not grant [`Granted::device_time`] gives none.
+/// and it never goes back. Every call after the first carries one: the first can come before the device's clock runs. A
+/// backend that does not grant [`Granted::device_time`] gives none.
 pub fn device_times_are_on_the_hosts_clock<H: Host>(host: &H, e: &Expect, now_ns: fn() -> u64) {
     /// Two readings of the clock in one call are this close, at the worst.
     const READING_NS: u64 = 5_000_000;
@@ -441,9 +442,13 @@ pub fn device_times_are_on_the_hosts_clock<H: Host>(host: &H, e: &Expect, now_ns
     let granted = s.granted().device_time;
     s.close();
     let mut last = 0;
-    for (at, now) in seen.iter() {
+    for (n, (at, now)) in seen.iter().enumerate() {
         let (at, now) = (at.load(Ordering::SeqCst), now.load(Ordering::SeqCst));
         if at == u64::MAX {
+            assert!(
+                n == 0 || !granted,
+                "{name}: device times were granted and call {n} has none"
+            );
             continue;
         }
         assert!(granted, "{name}: a device time that was not granted");

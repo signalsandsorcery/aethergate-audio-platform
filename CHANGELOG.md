@@ -10,6 +10,10 @@
   no call is late. `js/engine-worklet.js` gives the engine's `render` the
   time as a second argument, which an engine can leave out. `WebRunner::counters` gives the counters out, and
   `WebRunner::period_frames` the period.
+- Fixed in `aethergate-cpal`: headphones that are pulled out could start the speakers. When the system moved the default
+  before the device left its list, a stream with `AfterLoss::Hold` read it as a chosen move and played on. Such a stream
+  now looks for up to 0.2 s whether the device goes, and is held if it does. A default that is moved by hand is
+  followed that much later, by these streams only.
 - `Granted::device_time`: whether a backend's calls carry `IoTime::device_ns` (`aethergate-cpal`, `aethergate-coreaudio` and
   `aethergate-wasapi`), and `contract::device_times_are_on_the_hosts_clock`, which a backend's tests call with the host's
   clock. `RateMeter` and `drift_ppm` measure from those times how far two devices drift apart, such as a microphone and a
