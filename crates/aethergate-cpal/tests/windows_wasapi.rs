@@ -1,7 +1,7 @@
 //! Windows: the cpal backend over WASAPI shared mode. The default tests open no stream and play nothing: the device
 //! list and its ids. (A machine with no audio endpoint, as a CI runner may be, lists none, which is a valid answer.)
 //!
-//! Two tests are opt-in, because they open the default render endpoint (they play silence):
+//! Three tests are opt-in, because they open the default render endpoint (they play silence):
 //! `cargo test -p aethergate-cpal --test windows_wasapi -- --ignored`.
 #![cfg(windows)]
 
@@ -9,7 +9,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aethergate::contract::{self, Expect};
-use aethergate::{DeviceChoice, Direction, Granted, Host, Io, OpenRequest, Process, RateMeter};
+use aethergate::{
+    AfterLoss, DeviceChoice, Direction, Granted, Host, Io, OnChange, OpenRequest, Process,
+    RateMeter,
+};
 use aethergate_cpal::CpalHost;
 
 /// The clock of [`aethergate::IoTime::device_ns`].
@@ -88,6 +91,35 @@ fn the_real_output_places_its_calls() {
     let rate = meter.rate().expect("ten seconds of calls");
     println!("granted {nominal} Hz, measured {rate:?}, first call's lead {lead:?} ns");
     assert!((rate.hz / nominal - 1.0).abs() < 1e-3, "{rate:?}");
+}
+
+/// A stream that follows the default and is to be held after a loss is opened by its device's id. On a real endpoint it runs
+/// for three seconds without being opened again, on the device the system names as the default.
+#[test]
+#[ignore = "opens the default render endpoint and plays silence (opt-in): --ignored"]
+fn a_stream_that_is_to_be_held_runs_on_the_real_default() {
+    let host = CpalHost::new();
+    let mut request = OpenRequest::new(Direction::Output);
+    let s = host.open(&request, Box::new(Silent)).expect("the handle");
+    let default = s.granted().device.clone();
+    s.close();
+    request.on_change = OnChange::Recreate {
+        after_lost_default: AfterLoss::Hold,
+    };
+    let s = host.open(&request, Box::new(Silent)).expect("by id");
+    std::thread::sleep(Duration::from_secs(3));
+    let (now, calls) = (s.grant(), s.counters().read().callbacks);
+    println!(
+        "{calls} calls of {} frames at {} Hz",
+        now.period_frames, now.rate
+    );
+    assert_eq!(
+        (now.device, now.generation, now.fallback),
+        (default, 0, None)
+    );
+    assert!(!s.is_stopped() && !s.is_held());
+    assert!(calls >= 250, "{calls} calls in three seconds");
+    s.close();
 }
 
 #[test]

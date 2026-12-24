@@ -49,3 +49,21 @@ USB or Bluetooth ones, or a headphone socket that the sound settings list beside
 
 If the program prints a line that begins with `Note:`, please send that too. Send what it printed, what you heard, the
 computer's model, the system's version and the headphones. Nobody has done this yet.
+
+On Windows, how long the speakers sounded before this was mended was never measured either: Windows moves the stream by
+itself, and cpal ends it when it is told.
+
+### One device for the speakers and the headphone socket
+
+Many laptops have a single output device for both, and whatever drives the sound card switches between them inside it. Then
+no device is lost and the default does not move, so no backend here can tell that headphones were pulled out, and a stream
+with `AfterLoss::Hold` plays on through the speakers. Nothing in this repository looks at the socket itself.
+
+On Windows the driver decides whether there are one or two devices. With two, the headphones' device leaves the list and
+everything above holds. With one, a program can ask about the socket: from the device through
+[`IDeviceTopology`](https://learn.microsoft.com/en-us/windows/win32/api/devicetopology/nn-devicetopology-idevicetopology) to
+`IKsJackDescription`, whose [`IsConnected`](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/ksjack-description)
+says whether something is plugged in. It is always true where the hardware cannot detect a plug, and
+[`IKsJackDescription2`](https://learn.microsoft.com/en-us/windows/win32/api/devicetopology/nn-devicetopology-iksjackdescription2)
+says whether it can. We know of no notice of a change for an ordinary program, so it would have to look now and then. This
+is from reading, not from a test.
