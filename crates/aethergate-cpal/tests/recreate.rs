@@ -907,6 +907,23 @@ fn pulled_out_headphones_are_never_heard_on_speakers_the_system_moves_to() {
     }
 }
 
+/// The system names no default for a while, and then the same one again: the stream plays on, and nothing is opened.
+#[test]
+fn no_default_for_a_while_opens_nothing() {
+    for after in [AfterLoss::Hold, AfterLoss::Continue] {
+        let world = World::moving();
+        let o = open(&world, DeviceChoice::Default, recreate(after));
+        *world.default.lock().unwrap() = String::new();
+        std::thread::sleep(Duration::from_millis(700));
+        world.move_default("a");
+        std::thread::sleep(Duration::from_millis(700));
+        assert_eq!(world.opens.load(Ordering::SeqCst), 1, "{after:?}");
+        assert!(!o.stream.is_stopped());
+        plays_on(&o);
+        o.stream.close();
+    }
+}
+
 /// The device goes away, and the system names the next default only later. (`--cfg mutant_cpal_default_not_awaited` fails
 /// it.)
 #[test]
