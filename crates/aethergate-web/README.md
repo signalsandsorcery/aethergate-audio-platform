@@ -69,3 +69,36 @@ fills its own ring, then the worklet fades to that ring. The old Worker keeps pl
 - **Tested.** `node --test crates/aethergate-web/js/render-ring.test.mjs` runs a real `worker_threads` test: one Worker blocks for 150 ms
   and the ring being heard must not run dry. Grimoire's web instrument host uses this module for Surge XT;
   it has been checked in Chrome.
+
+## A microphone: `WebRunner::with_input`
+
+A browser gives a worklet what comes in and asks for what goes out in the same call. So a runner made with
+`WebRunner::with_input` has both, on one clock, and the process finds the frames that came in in `Io::input`.
+
+```js
+// in the worklet's process(inputs, outputs), before the engine renders a block
+const [microphone] = inputs[0];              // undefined until a source is connected
+if (microphone) {
+  heardView.set(microphone);                 // a Float32Array over planar_in_channel_mut(0)
+  engine.heard(microphone.length);           // the engine calls WebRunner::input_ready
+}
+engine.render(128);
+```
+
+- **One quantum.** `input_ready` counts for the quantum that comes next and for no other. A quantum without it has an
+  empty `Io::input`: silence that nobody recorded is not handed on as an input.
+- **The page asks.** `navigator.mediaDevices.getUserMedia` asks the person, and the page connects the stream to the worklet
+  node. This crate opens no microphone.
+- **Latency.** The runner does not know how long the sound takes from the microphone to the callback or from the callback
+  to the loudspeaker. The page can read what the browser says and tell the engine: `AudioContext.outputLatency`, an
+  estimate in seconds, and the `latency` of the microphone track's `getSettings()`, a target in seconds
+  ([MDN](https://developer.mozilla.org/en-US/docs/Web/API/AudioContext/outputLatency),
+  [MDN](https://developer.mozilla.org/en-US/docs/Web/API/MediaTrackSettings/latency)). Neither is a measurement.
+- **An input that is not connected** has no channels, and a block need not be 128 frames
+  ([MDN](https://developer.mozilla.org/en-US/docs/Web/API/AudioWorkletProcessor/process)): take the length from the
+  array.
+- **Not in `js/engine-worklet.js` yet.** The worklet that comes with this crate gives its engine no input. The lines
+  above are what a worklet of your own adds.
+- **Tested.** With a made-up input natively: what comes in is what the process gets, to the bit, and a minute of quanta
+  with an input allocates nothing. Not with a real microphone, and not in a browser.
+

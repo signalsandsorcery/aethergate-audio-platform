@@ -8,6 +8,11 @@
   same length where frames are missing, each gap counted and listed with its cause, in room that is made once. Plain
   arithmetic: no device and no thread. It does not use `IoTime::device_ns` yet, and it does not correct two clocks that
   drift apart during a long recording.
+- `aethergate-web`: an input. `WebRunner::with_input` makes a runner whose process also gets what the page records:
+  the worklet writes the frames that came in through `planar_in_channel_mut` and says how many with `input_ready`, and
+  the next quantum has them in `Io::input`. A quantum without that call has an empty input, as before a microphone is
+  connected. A runner made with `new` is unchanged. The page asks for the microphone; `js/engine-worklet.js` does not
+  pass an input yet.
 - Fixed: `aethergate-web` gave the process of an output stream an `Io::input` full of zeros. It is empty now, as the type says,
   and `Counters::input_silent_frames` no longer rises in an app that records nothing.
 - `aethergate-web`: calls that come late are counted in a browser. `WebRunner::render_quantum_at` takes the time of the call,

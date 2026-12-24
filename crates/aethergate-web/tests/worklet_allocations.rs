@@ -1,6 +1,8 @@
 //! An engine as `js/engine-worklet.js` runs it allocates nothing: the metronome example's exported functions, called
 //! natively in the worklet's order, under the guarded allocator. No test harness, so nothing else runs and is counted.
 
+use aethergate::{Granted, Io, Process};
+use aethergate_web::WebRunner;
 use runecraft_rt::alloc_guard::{GuardedAlloc, allocation_count};
 
 #[path = "../examples/metronome/lib.rs"]
@@ -8,6 +10,45 @@ mod metronome;
 
 #[global_allocator]
 static GUARD: GuardedAlloc = GuardedAlloc;
+
+/// Plays what it hears.
+struct Through;
+impl Process for Through {
+    fn prepare(&mut self, _granted: &Granted) {}
+    fn process(&mut self, io: &mut Io<'_>) {
+        io.output.fill(0.0);
+        let heard = io.input.len().min(io.output.len());
+        io.output[..heard].copy_from_slice(&io.input[..heard]);
+    }
+}
+
+/// A runner with an input, as a worklet with a microphone calls it: a minute of quanta, each with what came in.
+fn a_minute_with_an_input() {
+    let mut runner = WebRunner::with_input(Box::new(Through), 48_000, 2, 128);
+    let before = allocation_count();
+    let mut the_same = true;
+    for block in 0..22_500u32 {
+        let level = (block % 200) as f32 / 256.0;
+        for channel in 0..2 {
+            if let Some(room) = runner.planar_in_channel_mut(channel) {
+                room.fill(level + channel as f32);
+            }
+        }
+        runner.input_ready(128);
+        runner.render_quantum(128);
+        for channel in 0..2 {
+            let out = runner.planar_out_channel(channel, 128).unwrap_or(&[]);
+            the_same &= out.len() == 128 && out.iter().all(|s| *s == level + channel as f32);
+        }
+    }
+    let allocations = allocation_count() - before;
+    assert_eq!(
+        allocations, 0,
+        "allocations in a minute of blocks with an input"
+    );
+    assert!(the_same, "what came in is not what went out");
+    println!("a minute of blocks with an input: {allocations} allocations");
+}
 
 fn main() {
     // A count that cannot move would prove nothing.
@@ -43,4 +84,5 @@ fn main() {
     assert!(clicks_on_their_frames, "a beat was announced late");
     assert_eq!(metronome::late(), 0.0, "late calls");
     println!("a minute of blocks: {steps} beats announced, {allocations} allocations");
+    a_minute_with_an_input();
 }
