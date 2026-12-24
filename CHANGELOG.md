@@ -12,6 +12,12 @@
   same length where frames are missing, each gap counted and listed with its cause, in room that is made once and that
   `Laid::clear` empties for the next recording. Plain arithmetic: no device and no thread. It does not use
   `IoTime::device_ns` yet, and it does not correct two clocks that drift apart during a long recording.
+- `aethergate::align::heard_at`, for an app that takes notes played by hand against what sounds: the output frame
+  that was heard at a moment, from the output's calls and its latency, with how many calls it used and how far they
+  were spread. Where the platform says which frame is at the device at a time, as a browser's
+  `AudioContext.getOutputTimestamp()` does, that pair is handed over as one call with `StreamFacts::at_the_device`.
+  The module text says what in the answer is counted and what is an estimate. `AlignError` has one more case,
+  `BeforeTheOutput`, and `NoOutputCall` now reads "no output call within a second of it".
 - `aethergate-web`: an input. `WebRunner::with_input` makes a runner whose process also gets what the page records:
   the worklet writes the frames that came in through `planar_in_channel_mut` and says how many with `input_ready`, and
   the next quantum has them in `Io::input`. A quantum without that call has an empty input, as before a microphone is

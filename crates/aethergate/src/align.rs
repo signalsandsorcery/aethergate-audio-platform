@@ -1,7 +1,7 @@
 //! A recording lined up with what was heard, and the input laid down by its frames.
 //!
 //! An app that records over something it plays has two streams: an output and an input. Each counts its own frames,
-//! on its own device clock. This module answers two questions for such an app, with plain arithmetic: no device, no
+//! on its own device clock. This module answers three questions for such an app, with plain arithmetic: no device, no
 //! thread, and nothing here is called from an audio callback.
 //!
 //! # Which input frame was captured when an output frame was heard? [`align`]
@@ -29,6 +29,32 @@
 //! corrected. Where a backend gives [`crate::IoTime::device_ns`], the time a call's first frame is at the device, a
 //! line through the calls is not needed at all; this module does not use it yet.
 //!
+//! # Which output frame was heard at a moment? [`heard_at`]
+//!
+//! A key is pressed, a pad is hit: the app has a time, and wants the frame the player heard as they did it. This is
+//! the output's line of step 1 read the other way: `f = (t − line_out) · rate − latency_out`, to the nearest frame.
+//! No input stream is needed. The moment must be on the clock that the output's calls were read from.
+//!
+//! What is counted, and what is an estimate:
+//!
+//! - **Counted:** the device frames of the calls. The backend counts them; nothing here guesses them.
+//! - **An estimate: when a call began.** A clock is read at the start of each callback. The earliest call of the
+//!   second around the moment makes the line, so one late call does not move the answer. If every call of that second
+//!   was late, the answer is an earlier frame than was heard, by that much. The spread says how uneven they were.
+//! - **An estimate: the latency.** It is what the device says of itself. What it does not say counts as 0, and then
+//!   the answer is a later frame than was heard, by what is hidden.
+//! - **Not known here: how old the moment is.** A key press has a time stamp from the system or the browser. Between
+//!   the finger and that stamp lie the keyboard and its driver. An app can let the player tap along to a click and
+//!   take the average away; this module cannot see it.
+//! - **Not corrected:** the device's clock and the system's clock do not run at exactly the same speed. Only calls
+//!   within a second of the moment are used, so this does not add up over a long take.
+//!
+//! Where the platform itself says which frame is at the device at a time, as a browser does with
+//! `AudioContext.getOutputTimestamp()` (its `contextTime` and `performanceTime`; MDN Web Docs,
+//! <https://developer.mozilla.org/en-US/docs/Web/API/AudioContext/getOutputTimestamp>), hand that pair over as one
+//! [`Call`] with no frames and ask with [`StreamFacts::at_the_device`]: the pair is the line, and no latency is added.
+//! What the browser gives there is its own estimate.
+//!
 //! # What arrived, and what did not? [`Laid`]
 //!
 //! Input blocks are laid down by their device frame. A jump in the device frame, because the device lost frames or
@@ -38,7 +64,7 @@
 //! # Example
 //!
 //! ```
-//! use aethergate::align::{Call, Laid, StreamFacts, align};
+//! use aethergate::align::{Call, Laid, StreamFacts, align, heard_at};
 //!
 //! let output = StreamFacts { rate: 48_000, latency_frames: 480, capture_time: false };
 //! let input = StreamFacts { rate: 48_000, latency_frames: 0, capture_time: false };
@@ -51,6 +77,10 @@
 //! // Which input frame was captured as output frame 24,000 left the device? 480 frames of latency later.
 //! let lined_up = align(output, input, &out_calls, &in_calls, 24_000).unwrap();
 //! assert_eq!(lined_up.input_frame, 24_480);
+//!
+//! // A key was pressed at 510 ms. Which output frame did the player hear then? The one of the call at 500 ms.
+//! let heard = heard_at(output, &out_calls, ms(510)).unwrap();
+//! assert_eq!(heard.output_frame, 24_000);
 //!
 //! // The input laid down by its device frames: 100 frames never arrived, and are silence.
 //! let mut laid = Laid::new(48_000, 1, 16);
@@ -88,6 +118,16 @@ impl StreamFacts {
             latency_frames: l.output_queue_frames.unwrap_or_else(|| {
                 l.buffer_frames.unwrap_or(g.period_frames) + l.output_safety_frames.unwrap_or(0)
             }) + l.output_device_frames.unwrap_or(0),
+            capture_time: false,
+        }
+    }
+
+    /// The facts of an output whose calls say when their frame is at the device itself, not when a callback began:
+    /// no latency is added. See the [module](self) for where such a pair comes from.
+    pub fn at_the_device(rate: u32) -> StreamFacts {
+        StreamFacts {
+            rate,
+            latency_frames: 0,
             capture_time: false,
         }
     }
@@ -154,24 +194,27 @@ pub struct Alignment {
     pub in_spread_frames: f64,
 }
 
-/// Why two streams could not be lined up.
+/// Why two streams could not be lined up, or a moment not be found in the output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AlignError {
-    /// No output call within a second of the frame.
+    /// No output call within a second of the frame, or of the moment.
     NoOutputCall,
     /// No input call within a second of the moment the frame was heard.
     NoInputCall,
     /// The frame was heard before the input's frame 0 was captured.
     BeforeTheInput,
+    /// The moment was before the output's frame 0 was heard.
+    BeforeTheOutput,
 }
 
 impl fmt::Display for AlignError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            AlignError::NoOutputCall => "no output call within a second of that frame",
+            AlignError::NoOutputCall => "no output call within a second of it",
             AlignError::NoInputCall => "no input call within a second of the moment it was heard",
             AlignError::BeforeTheInput => "it was heard before the input's first frame",
+            AlignError::BeforeTheOutput => "it was before the output's first frame was heard",
         })
     }
 }
@@ -229,6 +272,49 @@ pub fn align(
         out_spread_frames: out_spread / ns_out,
         in_calls: in_count,
         in_spread_frames: in_spread / ns_in,
+    })
+}
+
+/// Which output frame was heard at a moment, and from what it was worked out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Heard {
+    /// The moment that was asked for, in nanoseconds on the clock of the calls.
+    pub ns: u64,
+    /// The output device frame that was heard then. It may be one that no call has rendered yet: the line goes on.
+    pub output_frame: u64,
+    /// The output latency used, in frames.
+    pub out_latency_frames: u32,
+    /// How many output calls the line was found from.
+    pub out_calls: usize,
+    /// How much later than the earliest of them these calls began on average, in frames.
+    pub out_spread_frames: f64,
+}
+
+/// The output frame that was heard at the moment `ns`: the frame a player heard as they pressed a key then.
+///
+/// `out_calls` are the calls of the output so far, in any order. Only those that began within a second of `ns` are
+/// used. See the [module](self) for the arithmetic, and for what in it is counted and what is an estimate.
+pub fn heard_at(output: StreamFacts, out_calls: &[Call], ns: u64) -> Result<Heard, AlignError> {
+    let ns_out = 1e9 / f64::from(output.rate);
+    let near = |c: &&Call| c.ns.abs_diff(ns) as f64 <= WINDOW_S * 1e9;
+    // The same line as `align` finds: the earliest (call start − frame time).
+    let (line, spread, count) = earliest(
+        out_calls
+            .iter()
+            .filter(near)
+            .map(|c| c.ns as f64 - c.frame as f64 * ns_out),
+    )
+    .ok_or(AlignError::NoOutputCall)?;
+    let frame = ((ns as f64 - line) / ns_out - f64::from(output.latency_frames)).round();
+    if frame < 0.0 {
+        return Err(AlignError::BeforeTheOutput);
+    }
+    Ok(Heard {
+        ns,
+        output_frame: frame as u64,
+        out_latency_frames: output.latency_frames,
+        out_calls: count,
+        out_spread_frames: spread / ns_out,
     })
 }
 
@@ -604,6 +690,208 @@ mod tests {
         assert_eq!(
             AlignError::BeforeTheInput.to_string(),
             "it was heard before the input's first frame"
+        );
+    }
+
+    #[test]
+    fn the_frame_heard_at_a_moment_by_hand() {
+        // Calls of 480 frames every 10 ms from 0. The buffer and the device together: 517 frames.
+        let output = StreamFacts {
+            latency_frames: 517,
+            ..FACTS
+        };
+        let outs = out_calls(480, 144_000, 48_000, |_| 0);
+        // Frame 72,000 is rendered by the call at 1.5 s and heard 517 frames later.
+        let moment = ns(72_000 + 517, 48_000);
+        let h = heard_at(output, &outs, moment).unwrap();
+        assert_eq!((h.ns, h.output_frame), (moment, 72_000));
+        assert_eq!(h.out_latency_frames, 517);
+        // The calls that began within a second of the moment: 100 a second each way, both ends counted, less the
+        // one call that is 10.77 ms short of a second after.
+        assert_eq!(h.out_calls, 200);
+        assert!(h.out_spread_frames.abs() < 1e-3);
+        // To the nearest frame: 10 microseconds are not half a frame at 48 kHz, 11 are.
+        assert_eq!(
+            heard_at(output, &outs, moment + 10_000)
+                .unwrap()
+                .output_frame,
+            72_000
+        );
+        assert_eq!(
+            heard_at(output, &outs, moment + 11_000)
+                .unwrap()
+                .output_frame,
+            72_001
+        );
+        assert_eq!(
+            heard_at(output, &outs, moment - 11_000)
+                .unwrap()
+                .output_frame,
+            71_999
+        );
+        // A moment after the last call that was handed over: the line goes on.
+        let late = heard_at(output, &outs, ns(144_000 + 517 + 4_800, 48_000)).unwrap();
+        assert_eq!(late.output_frame, 144_000 + 4_800);
+    }
+
+    #[test]
+    fn the_frame_heard_is_the_frame_that_align_takes_the_moment_of() {
+        // `align` says which input frame was captured as an output frame was heard. With an input that began with
+        // the output and has no latency, that input frame is the moment, in frames. Asked the other way, the moment
+        // gives the output frame back.
+        let output = StreamFacts {
+            latency_frames: 256 + 91,
+            ..FACTS
+        };
+        let outs = out_calls(
+            256,
+            240_000,
+            48_000,
+            |k| if k % 4 == 3 { 2_000_000 } else { 0 },
+        );
+        let ins = in_calls(256, 240_000, 48_000, 0, |_| 0);
+        for frame in [48_000, 60_001, 99_999, 150_000] {
+            let a = align(output, FACTS, &outs, &ins, frame).unwrap();
+            assert_eq!(a.input_frame, frame + 256 + 91);
+            let h = heard_at(output, &outs, ns(a.input_frame, 48_000)).unwrap();
+            assert_eq!(h.output_frame, frame, "frame {frame}");
+        }
+    }
+
+    #[test]
+    fn late_calls_do_not_move_the_frame_heard_and_are_reported() {
+        let even = out_calls(256, 96_000, 48_000, |_| 0);
+        let uneven = out_calls(
+            256,
+            96_000,
+            48_000,
+            |k| if k % 3 == 1 { 3_000_000 } else { 0 },
+        );
+        let moment = ns(48_000, 48_000);
+        let (a, b) = (
+            heard_at(FACTS, &even, moment).unwrap(),
+            heard_at(FACTS, &uneven, moment).unwrap(),
+        );
+        assert_eq!((a.output_frame, b.output_frame), (48_000, 48_000));
+        // A third of the calls by 144 frames.
+        assert!(
+            (b.out_spread_frames - 48.0).abs() < 0.5,
+            "{}",
+            b.out_spread_frames
+        );
+        // If every call of that second is late, nothing here can know: an earlier frame is said, by that much.
+        let all = out_calls(256, 96_000, 48_000, |_| 3_000_000);
+        assert_eq!(
+            heard_at(FACTS, &all, moment).unwrap().output_frame,
+            48_000 - 144
+        );
+    }
+
+    #[test]
+    fn only_the_calls_within_a_second_of_the_moment_count_for_it() {
+        // The device stood still for 100 ms after frame 96,000: from there on every frame is 100 ms later.
+        let mut outs = out_calls(256, 240_000, 48_000, |_| 0);
+        for call in outs.iter_mut().filter(|c| c.frame >= 96_000) {
+            call.ns += 100_000_000;
+        }
+        // Well before it and well after it, each side has its own line.
+        let before = heard_at(FACTS, &outs, ns(40_000, 48_000)).unwrap();
+        let after = heard_at(FACTS, &outs, ns(200_000, 48_000) + 100_000_000).unwrap();
+        assert_eq!((before.output_frame, after.output_frame), (40_000, 200_000));
+        // One call an hour old, and seemingly early by a second, is not looked at.
+        outs.push(Call {
+            frame: 172_800_000,
+            frames: 256,
+            ns: 3_599_000_000_000,
+        });
+        assert_eq!(heard_at(FACTS, &outs, ns(40_000, 48_000)).unwrap(), before);
+        // On its edge: a call that began exactly a second before the moment counts, one nanosecond more does not.
+        let one = [Call {
+            frame: 0,
+            frames: 256,
+            ns: 5_000_000_000,
+        }];
+        assert_eq!(
+            heard_at(FACTS, &one, 6_000_000_000).unwrap().output_frame,
+            48_000
+        );
+        assert_eq!(
+            heard_at(FACTS, &one, 6_000_000_001),
+            Err(AlignError::NoOutputCall)
+        );
+        assert_eq!(
+            heard_at(FACTS, &one, 4_000_000_000 - 1),
+            Err(AlignError::NoOutputCall)
+        );
+    }
+
+    #[test]
+    fn a_moment_that_cannot_be_found_says_why() {
+        let output = StreamFacts {
+            latency_frames: 480,
+            ..FACTS
+        };
+        // The output's frame 0 was rendered at 2 s and heard 10 ms later.
+        let outs: Vec<Call> = out_calls(480, 96_000, 48_000, |_| 2_000_000_000);
+        assert_eq!(
+            heard_at(output, &[], 2_500_000_000),
+            Err(AlignError::NoOutputCall)
+        );
+        assert_eq!(
+            heard_at(output, &outs, 500_000_000),
+            Err(AlignError::NoOutputCall)
+        );
+        assert_eq!(
+            heard_at(output, &outs, 2_010_000_000).unwrap().output_frame,
+            0
+        );
+        // Half a frame before frame 0 is still frame 0; a whole frame before it is before the output.
+        assert_eq!(
+            heard_at(output, &outs, 2_010_000_000 - 10_000)
+                .unwrap()
+                .output_frame,
+            0
+        );
+        assert_eq!(
+            heard_at(output, &outs, 2_010_000_000 - 21_000),
+            Err(AlignError::BeforeTheOutput)
+        );
+        assert_eq!(
+            heard_at(output, &outs, 2_005_000_000),
+            Err(AlignError::BeforeTheOutput)
+        );
+        assert_eq!(
+            AlignError::BeforeTheOutput.to_string(),
+            "it was before the output's first frame was heard"
+        );
+        assert_eq!(
+            AlignError::NoOutputCall.to_string(),
+            "no output call within a second of it"
+        );
+    }
+
+    #[test]
+    fn a_frame_and_its_time_at_the_device_are_the_line() {
+        // What a browser says: frame 441,000 is at the device at 12.5 s. 20 ms later a key is pressed.
+        let pair = [Call {
+            frame: 441_000,
+            frames: 0,
+            ns: 12_500_000_000,
+        }];
+        let facts = StreamFacts::at_the_device(44_100);
+        assert_eq!(
+            (facts.rate, facts.latency_frames, facts.capture_time),
+            (44_100, 0, false)
+        );
+        let h = heard_at(facts, &pair, 12_520_000_000).unwrap();
+        assert_eq!(
+            (h.output_frame, h.out_latency_frames, h.out_calls),
+            (441_000 + 882, 0, 1)
+        );
+        // And a key pressed 20 ms before the pair was read.
+        assert_eq!(
+            heard_at(facts, &pair, 12_480_000_000).unwrap().output_frame,
+            441_000 - 882
         );
     }
 
