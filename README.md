@@ -23,7 +23,10 @@ ecosystem. [Studio](https://github.com/signalsandsorcery/studio) is the desktop 
 | [`aethergate`](crates/aethergate) | The interface: devices, opening a stream, the audio callback, counters and events. Two ways to run with no hardware: `FakeHost`, a simulated device, and `Offline`, as fast as the computer allows. No unsafe code |
 | [`aethergate-coreaudio`](crates/aethergate-coreaudio) | Output and input on macOS, on the device's own audio thread: channel names, latency, overload counts, lost devices. Shared access, at the device's own buffer size. An input opens only when the user has already allowed the microphone, and while a device plays, its inputs are switched off. Its `simulator` feature (tests only) puts the same code over scripted devices, for an app's own tests |
 | [`aethergate-wasapi`](crates/aethergate-wasapi) | Input on Windows (WASAPI, shared, event-driven), on the stream's own thread: lost frames from the device's own position, an endpoint that disappears or stops delivering. An input opens only when Windows' privacy settings let this app use the microphone; reading them asks the user nothing |
-| [`aethergate-cpal`](crates/aethergate-cpal) | Output on Linux (ALSA, and PulseAudio or PipeWire through it; JACK with the `jack` feature) and Windows (WASAPI, shared), over [cpal](https://github.com/RustAudio/cpal). It notices a sound server that dies, and never hangs on close |
+| [`aethergate-cpal`](crates/aethergate-cpal) | Output and input on Linux (ALSA, and PulseAudio or PipeWire through it; JACK with the `jack` feature) and Windows (WASAPI, shared), over [cpal](https://github.com/RustAudio/cpal). It notices a sound server that dies, and never hangs on close |
+| [`aethergate-ios`](crates/aethergate-ios) | Output on iOS through RemoteIO. It has run in the simulator only |
+| [`aethergate-android`](crates/aethergate-android) | Output on Android through AAudio, with the `native-aaudio` feature. It has run in the emulator only |
+| [`aethergate-web`](crates/aethergate-web) | Drives a `Process` from a browser AudioWorklet |
 
 A panic in your callback silences that stream and is counted; it does not take the app down, in a build that unwinds on panic.
 A device that disappears, or that another app changes, stops the stream and posts an event.
@@ -45,6 +48,9 @@ build-essential pkg-config libasound2-dev` on Ubuntu). Each example below is a w
 ```sh
 cargo add aethergate --git https://github.com/signalsandsorcery/aethergate-audio-platform
 ```
+
+Releases are on [crates.io](https://crates.io/crates/aethergate): `cargo add aethergate`. This page describes the main branch, which can be ahead of the
+published version.
 
 ```rust
 use aethergate::{Granted, Io, Offline, Process};
@@ -189,7 +195,8 @@ it; it opens the microphone, so Windows shows its indicator.
   AudioWorklet, so slow work (a preset load) never runs on the audio thread.
 - **iOS.** Output plays through RemoteIO. It has run in the iOS simulator only (iPhone 16, iOS 18.2, 2026-12-22), never on a
   phone or tablet. There is no input.
-- **Android.** The host interface is present. Native device open still returns `Unsupported`.
+- **Android.** With the `native-aaudio` feature, output plays through AAudio. It has run in the emulator only, never on a
+  phone or tablet. Without the feature, opening a device returns `Unsupported`. There is no input.
 - **Shared-memory meters:** levels another process can read at display rate, with no round trip per frame.
 
 ## Design principles
