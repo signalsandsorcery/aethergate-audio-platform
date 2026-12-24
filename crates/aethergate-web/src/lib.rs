@@ -52,6 +52,7 @@ pub struct WebRunner {
     rendered_frames: u64,
     /// Set by the first call that comes with its time.
     period: Option<PeriodFinder>,
+    period_frames: Option<u32>,
     interleaved_out: Vec<f32>,
     planar_out: Vec<f32>,
 }
@@ -86,6 +87,7 @@ impl WebRunner {
             sample_rate: sample_rate.max(1),
             rendered_frames: 0,
             period: None,
+            period_frames: None,
             interleaved_out: vec![0.0; buf_len],
             planar_out: vec![0.0; buf_len],
         }
@@ -99,6 +101,12 @@ impl WebRunner {
     /// The counters: calls, late calls, panics.
     pub fn counters(&self) -> Arc<Counters> {
         self.runner.counters()
+    }
+
+    /// How many frames the device takes at a time, as [`WebRunner::render_quantum_at`] has found it from the calls. `None`
+    /// until it is known, and always if the calls come without their time. It can change with the device.
+    pub fn period_frames(&self) -> Option<u32> {
+        self.period_frames
     }
 
     /// Returns a mutable slice for planar channel `ch` of the output buffer (`len == max_frames`).
@@ -159,6 +167,7 @@ impl WebRunner {
         // For the calls after this one: the one that ended the group is judged by what was known before it.
         if let Some(period) = found {
             self.runner.set_late_period(period);
+            self.period_frames = Some(period);
         }
         rendered
     }
@@ -457,6 +466,8 @@ mod tests {
                 assert_eq!(rendered, 128);
             }
         }
+        let found = with_time.then_some(quanta as u32 * 128);
+        assert_eq!(runner.period_frames(), found);
         runner.counters().read().late
     }
 
