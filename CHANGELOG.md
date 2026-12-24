@@ -14,6 +14,11 @@
   before the device left its list, a stream with `AfterLoss::Hold` read it as a chosen move and played on. Such a stream
   now looks for up to 0.2 s whether the device goes, and is held if it does. A default that is moved by hand is
   followed that much later, by these streams only.
+- `aethergate-coreaudio` opens a stream again under `OnChange::Recreate`, as the other backends do; before, it stopped the
+  stream. It runs `contract::all_scripted` on its simulated device, for output and input. When the default moves, a stream
+  with `AfterLoss::Hold` plays on where it is for 0.2 s, to see whether its device goes away. A preferred rate that another
+  app keeps changing is written again at most once in two seconds. An input that was paused has thirty seconds for its first
+  call after the pause, as after an open; it had one. New in its `simulator`: `SimDevice::stop_takes`.
 - `Granted::device_time`: whether a backend's calls carry `IoTime::device_ns` (`aethergate-cpal`, `aethergate-coreaudio` and
   `aethergate-wasapi`), and `contract::device_times_are_on_the_hosts_clock`, which a backend's tests call with the host's
   clock. `RateMeter` and `drift_ppm` measure from those times how far two devices drift apart, such as a microphone and a

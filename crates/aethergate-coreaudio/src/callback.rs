@@ -1,8 +1,12 @@
 //! The IO callback's body: the stream's runner, between the device's buffers and the app's interleaved ones.
+//!
+//! The runner is in a slot, because a stream that is opened again takes it along to its next device. While the slot is
+//! empty, a call is silent.
 
 use std::cell::UnsafeCell;
-use std::sync::PoisonError;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use aethergate::runner::Runner;
 use aethergate::{CLOCK_RESET, Counters, DISCONTINUITY, Direction, IoTime};
@@ -11,7 +15,7 @@ use runecraft_rt::{alloc_guard, clock};
 use crate::hal::{Cycle, Handler, Input, Output, Stamp};
 
 struct State {
-    runner: Runner,
+    runner: Option<Runner>,
     /// Frames a second.
     rate: u32,
     direction: Direction,
@@ -38,22 +42,18 @@ pub(crate) struct Callback {
 unsafe impl Sync for Callback {}
 
 impl Callback {
+    /// A callback with an empty slot.
     pub(crate) fn new(
-        runner: Runner,
+        rate: u32,
         direction: Direction,
         channels: usize,
         max_frames: usize,
     ) -> Callback {
-        let rate = runner
-            .current()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .rate;
         Callback {
             busy: AtomicBool::new(false),
             restarted: AtomicBool::new(false),
             state: UnsafeCell::new(State {
-                runner,
+                runner: None,
                 rate,
                 direction,
                 scratch: vec![0.0; channels * max_frames].into_boxed_slice(),
@@ -61,6 +61,32 @@ impl Callback {
                 next: None,
             }),
         }
+    }
+
+    /// Runs `f` between two calls, or gives `None` if a call does not end within `patience`. Never called by the device.
+    fn between_calls<T>(&self, patience: Duration, f: impl FnOnce(&mut State) -> T) -> Option<T> {
+        let began = Instant::now();
+        while self.busy.swap(true, Ordering::Acquire) {
+            if began.elapsed() >= patience {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        // SAFETY: `busy` is held.
+        let out = f(unsafe { &mut *self.state.get() });
+        self.busy.store(false, Ordering::Release);
+        Some(out)
+    }
+
+    /// Puts the runner in, before the device is started.
+    pub(crate) fn give(&self, runner: Runner) {
+        self.between_calls(Duration::MAX, |state| state.runner = Some(runner));
+    }
+
+    /// Takes the runner out. `None` when there is none, or when a call holds it for longer than `patience`.
+    pub(crate) fn take(&self, patience: Duration) -> Option<Runner> {
+        self.between_calls(patience, |state| state.runner.take())
+            .flatten()
     }
 }
 
@@ -90,8 +116,11 @@ impl Handler for Callback {
 impl State {
     fn cycle(&mut self, cycle: &mut Cycle<'_>) {
         cycle.output.silence();
+        let Some(runner) = &mut self.runner else {
+            return;
+        };
         if !alloc_guard::thread_primed() {
-            self.runner.prime(&mut self.scratch);
+            runner.prime(&mut self.scratch);
             return;
         }
         match self.direction {
@@ -117,6 +146,9 @@ impl State {
     fn play(&mut self, out: &mut Output<'_>, stamp: Stamp) {
         let frames = out.frames();
         let (start, _, mut flags) = self.place(stamp, frames);
+        let Some(runner) = &mut self.runner else {
+            return;
+        };
         let host_ns = clock::ticks_to_ns(clock::host_ticks());
         let device_ns = stamp.host_ticks.map(clock::ticks_to_ns);
         let room = self.scratch.len() / self.channels;
@@ -126,7 +158,7 @@ impl State {
             let block = &mut self.scratch[..n * self.channels];
             let time = IoTime::new(start + done as u64, host_ns, flags)
                 .at_device(later(device_ns, done, self.rate));
-            self.runner.run(n, block, &[], time);
+            runner.run(n, block, &[], time);
             deliver(out, block, self.channels, done);
             done += n;
             flags = 0;
@@ -136,8 +168,11 @@ impl State {
     fn record(&mut self, input: &Input<'_>, stamp: Stamp) {
         let frames = input.frames();
         let (start, mut lost, mut flags) = self.place(stamp, frames);
+        let Some(runner) = &mut self.runner else {
+            return;
+        };
         if flags != 0 {
-            Counters::bump(&self.runner.counters().input_discontinuities);
+            Counters::bump(&runner.counters().input_discontinuities);
         }
         let host_ns = clock::ticks_to_ns(stamp.host_ticks.unwrap_or_else(clock::host_ticks));
         let device_ns = stamp.host_ticks.map(clock::ticks_to_ns);
@@ -150,7 +185,7 @@ impl State {
             let time = IoTime::new(start + done as u64, host_ns, flags)
                 .at_device(later(device_ns, done, self.rate))
                 .after_losing(lost);
-            self.runner.run(n, &mut [], block, time);
+            runner.run(n, &mut [], block, time);
             done += n;
             (lost, flags) = (0, 0);
         }

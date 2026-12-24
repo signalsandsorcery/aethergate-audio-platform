@@ -99,6 +99,8 @@ pub struct SimDevice {
     pub input_silent: bool,
     /// It stops calling its streams, and says nothing.
     pub stalled: bool,
+    /// How long it keeps a call that stops it.
+    pub stop_takes: Duration,
     /// Its calls carry times on this computer's clock: a block is played one block after its call, and was recorded one
     /// block before it. Otherwise the clock is the count of frames, so that a test knows every time beforehand.
     pub on_host_clock: bool,
@@ -133,6 +135,7 @@ impl SimDevice {
             clock_domain: 0,
             input_silent: false,
             stalled: false,
+            stop_takes: Duration::ZERO,
             on_host_clock: false,
         }
     }
@@ -602,7 +605,13 @@ fn call(inner: &Arc<Inner>, proc: u64) -> bool {
             output_time: stamp(played_at),
         }
     };
-    handler.io(&mut cycle);
+    {
+        // The whole call is watched, not only the app's part of it. Not a thread's first, which makes the thread ready.
+        #[cfg(test)]
+        let _watched = runecraft_rt::alloc_guard::thread_primed()
+            .then(runecraft_rt::alloc_guard::RealtimeScope::enter);
+        handler.io(&mut cycle);
+    }
     let mut w = inner.world();
     let Some(p) = w.procs.iter_mut().find(|p| p.id == proc) else {
         return true;
@@ -860,7 +869,7 @@ impl Hal for SimHal {
         Ok(())
     }
     fn stop(&mut self, dev: hal::DeviceId, id: IoProcId) -> Result<(), HalError> {
-        {
+        let takes = {
             let mut w = self.0.world();
             if w.fails(SimFailure::Stop) {
                 return Err(FAILED);
@@ -870,8 +879,10 @@ impl Hal for SimHal {
             if std::mem::take(&mut p.running) {
                 p.stopped = Some(Instant::now());
             }
-        }
+            w.slot(dev)?.dev.stop_takes
+        };
         self.halt(id);
+        thread::sleep(takes);
         Ok(())
     }
     fn destroy_io_proc(&mut self, dev: hal::DeviceId, id: IoProcId) -> Result<(), HalError> {
