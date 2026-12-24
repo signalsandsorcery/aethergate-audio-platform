@@ -78,6 +78,9 @@
   reads per wake. A stream held after a lost default is open on the new default and not started: no microphone is
   captured until `Stream::release_hold`. An invalidated client on an endpoint still listed now ends an
   `OnChange::Stop` stream with `Event::ResetRequest` (it was `Event::Lost`).
+- `contract::Bench` and `contract::all_scripted`: two checks no real device can be asked for, run on a backend's scripted
+  device. A stream that ends with its device still listed asks for a reset and one whose device is gone is lost; a stream
+  held after a lost default is not called, and a held input's new device is not started, until the hold is released.
 - `RoleReport::Pending` and `Change::Role`: a grant reported before its thread's first call says `Pending`, never a
   guess (every `Event::Regranted` of the cpal and WASAPI backends, and a cpal open whose first call is late). When the
   first call has settled the thread's class, `Stream::grant` reads it and one `Event::Changed` with `Change::Role` announces it

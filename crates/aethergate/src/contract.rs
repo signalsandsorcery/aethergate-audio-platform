@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::{
-    Configure, DeviceChoice, Direction, FLOOR_PERIOD_NS, Granted, Host, HostError, Io, OpenError,
-    OpenRequest, Process, Stream, Want,
+    AfterLoss, Configure, DeviceChoice, DeviceId, Direction, Event, EventSink, FLOOR_PERIOD_NS,
+    Granted, Host, HostError, Io, OnChange, OpenError, OpenRequest, Process, Stream, Want,
 };
 
 /// What the checks may assume about the device a host opens.
@@ -394,7 +394,166 @@ pub fn current_matches_an_open<H: Host>(host: &H, e: &Expect) {
     s.close();
 }
 
-/// Every check above.
+/// A backend's scripted device, for the checks no real device can be asked for: [`Host`] has no call that breaks a
+/// stream. Each check takes a fresh bench, with at least two devices of the direction under test; the stream opened on
+/// [`DeviceChoice::Default`] runs on the first default.
+pub trait Bench {
+    /// The host under test.
+    type Host: Host;
+    /// The host, on the scripted device.
+    fn host(&self) -> &Self::Host;
+    /// The system ends the streams on the default device while the device stays in the list and stays the default (its
+    /// format was changed, its driver restarted).
+    fn end_while_listed(&self);
+    /// The default device is pulled out: it leaves the list, another becomes the default, and its streams end.
+    fn unplug(&self);
+    /// How many times a device has been started, over every stream, or `None` where the script cannot tell.
+    fn starts(&self) -> Option<u64>;
+}
+
+fn sink<H: Host>(host: &H) -> (crate::Watch, std::sync::mpsc::Receiver<Event>) {
+    let (sink, events) = EventSink::channel(64);
+    let watch = host
+        .watch(sink)
+        .unwrap_or_else(|x| panic!("{}: a watch: {x}", host.name()));
+    (watch, events)
+}
+
+/// Wait for a posted event that `want` picks.
+fn wait_event(
+    e: &Expect,
+    name: &str,
+    events: &std::sync::mpsc::Receiver<Event>,
+    what: &str,
+    want: impl Fn(&Event) -> bool,
+) -> Event {
+    let end = Instant::now() + e.patience;
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        match events.recv_timeout(left) {
+            Ok(event) if want(&event) => return event,
+            Ok(_) => {}
+            Err(_) => panic!("{name}: never posted: {what}"),
+        }
+    }
+}
+
+/// A stream that stops on a change ([`OnChange::Stop`]) says why it ended, by where its device is now:
+/// - **still listed**: [`Event::ResetRequest`], or [`Event::Changed`] from a backend that knows what changed. Opening
+///   the same device again is expected to work, so it is never [`Event::Lost`];
+/// - **gone from the list**: [`Event::Lost`].
+///
+/// Either way the same event is posted to the watch, and `process` is not called again.
+pub fn a_broken_stream_says_why<B: Bench>(bench: impl Fn() -> B, e: &Expect) {
+    for unplugged in [false, true] {
+        let b = bench();
+        let host = b.host();
+        let name = host.name();
+        let (_watch, events) = sink(host);
+        let mut r = e.request();
+        r.device = DeviceChoice::Default;
+        r.on_change = OnChange::Stop;
+        let (p, h) = probe(0);
+        let s = open_ok(host, &r, p);
+        let id: DeviceId = s.granted().device.clone();
+        wait_for(e, "a first call", || h.calls.load(Ordering::SeqCst) >= 1);
+        match unplugged {
+            true => b.unplug(),
+            false => b.end_while_listed(),
+        }
+        wait_for(e, "the end of a broken stream", || s.is_stopped());
+        let why = s
+            .ended_by()
+            .unwrap_or_else(|| panic!("{name}: a broken stream says why it ended"));
+        if unplugged {
+            assert_eq!(
+                why,
+                Event::Lost(id),
+                "{name}: a device gone from the list is lost"
+            );
+        } else {
+            let kept = match &why {
+                Event::ResetRequest(on) | Event::Changed { id: on, .. } => *on == id,
+                _ => false,
+            };
+            assert!(
+                kept,
+                "{name}: a stream that ended with its device still listed asks for a reset, not {why:?}"
+            );
+        }
+        wait_event(e, name, &events, "the event a stream ended with", |x| {
+            *x == why
+        });
+        // A call in flight may finish.
+        std::thread::sleep(Duration::from_millis(50));
+        let at = h.calls.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            h.calls.load(Ordering::SeqCst),
+            at,
+            "{name}: no call after the end"
+        );
+        s.close();
+    }
+}
+
+/// A stream recreated under [`AfterLoss::Hold`] rests on its new device until [`Stream::release_hold`]: `process` is
+/// not called, and an input's new device is not even started, so no microphone the app did not choose is captured.
+/// Released, the stream runs, on a device started once more.
+pub fn a_held_stream_rests<B: Bench>(bench: impl Fn() -> B, e: &Expect) {
+    let b = bench();
+    let host = b.host();
+    let name = host.name();
+    let (_watch, events) = sink(host);
+    let mut r = e.request();
+    r.device = DeviceChoice::Default;
+    r.on_change = OnChange::Recreate {
+        after_lost_default: AfterLoss::Hold,
+    };
+    let (p, h) = probe(0);
+    let s = open_ok(host, &r, p);
+    wait_for(e, "a first call", || h.calls.load(Ordering::SeqCst) >= 1);
+    let started = b.starts();
+    b.unplug();
+    wait_event(e, name, &events, "a new grant after the loss", |x| {
+        matches!(x, Event::Regranted { .. })
+    });
+    assert!(s.is_held(), "{name}: held after the default was lost");
+    let at = h.calls.load(Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        h.calls.load(Ordering::SeqCst),
+        at,
+        "{name}: no call while held"
+    );
+    if e.direction == Direction::Input {
+        assert_eq!(
+            b.starts(),
+            started,
+            "{name}: a held input's new device is not started"
+        );
+    }
+    s.release_hold();
+    wait_for(e, "a call after the hold", || {
+        h.calls.load(Ordering::SeqCst) > at
+    });
+    if e.direction == Direction::Input {
+        assert_eq!(
+            b.starts(),
+            started.map(|n| n + 1),
+            "{name}: a released input's new device is started once"
+        );
+    }
+    s.close();
+}
+
+/// Every check that needs a scripted device. A backend's own tests run this beside [`all`].
+pub fn all_scripted<B: Bench>(bench: impl Fn() -> B, e: &Expect) {
+    a_broken_stream_says_why(&bench, e);
+    a_held_stream_rests(&bench, e);
+}
+
+/// Every check above that a real device can pass too. With a scripted device, run [`all_scripted`] as well.
 pub fn all<H: Host>(host: &H, e: &Expect) {
     negotiation(host, e);
     plays_and_closes(host, e);

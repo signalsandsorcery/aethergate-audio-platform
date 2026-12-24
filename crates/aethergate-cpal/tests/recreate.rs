@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use aethergate::contract::{self, Bench, Expect};
 use aethergate::{
     AfterLoss, CLOCK_RESET, Change, DISCONTINUITY, DeviceChoice, DeviceId, Direction, Event,
     EventSink, Granted, Host, Io, OnChange, OpenRequest, Process, RoleReport, Stream, ThreadClass,
@@ -725,4 +726,40 @@ fn a_paused_stream_stays_paused_on_its_new_device() {
     assert_eq!(o.stream.resume(), Ok(()));
     plays_on(&o);
     o.stream.close();
+}
+
+struct WorldBench {
+    world: Arc<World>,
+    host: CpalHost,
+}
+
+impl Bench for WorldBench {
+    type Host = CpalHost;
+    fn host(&self) -> &CpalHost {
+        &self.host
+    }
+    fn end_while_listed(&self) {
+        self.world
+            .end(cpal::ErrorKind::DeviceNotAvailable, 1, |l| l.device == "a");
+    }
+    fn unplug(&self) {
+        self.world.unplug("a");
+    }
+    fn starts(&self) -> Option<u64> {
+        None
+    }
+}
+
+/// The contract's checks of a broken stream. (`--cfg mutant_cpal_broke_always_lost` fails it.)
+#[test]
+fn the_scripted_contract_holds() {
+    let e = Expect::new(DeviceChoice::Default, Direction::Output, 22_050, 8, 480);
+    let bench = || {
+        let world = World::new();
+        WorldBench {
+            host: host(&world),
+            world,
+        }
+    };
+    contract::all_scripted(bench, &e);
 }

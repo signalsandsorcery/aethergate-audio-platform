@@ -307,6 +307,45 @@ fn the_generic_contract_holds() {
     contract::all(&host, &e);
 }
 
+/// The simulated endpoints, as the contract's scripted checks drive them.
+struct SimBench {
+    sim: Sim,
+    host: HostOf<Sim>,
+}
+
+impl contract::Bench for SimBench {
+    type Host = HostOf<Sim>;
+    fn host(&self) -> &HostOf<Sim> {
+        &self.host
+    }
+    fn end_while_listed(&self) {
+        *self.sim.0.fail_after.lock().unwrap() = Some((0, ApiError::Invalidated));
+    }
+    fn unplug(&self) {
+        self.sim.0.endpoints.lock().unwrap().retain(|e| e.id != MIC);
+        *self.sim.0.default.lock().unwrap() = Some(USB.into());
+        self.end_while_listed();
+    }
+    fn starts(&self) -> Option<u64> {
+        Some(self.sim.0.starts.load(Ordering::SeqCst).into())
+    }
+}
+
+/// The contract's checks of a broken stream. (`--cfg mutant_wasapi_invalidated_always_lost` and
+/// `--cfg mutant_wasapi_held_captures` each fail it.)
+#[test]
+fn the_scripted_contract_holds() {
+    let e = Expect::new(DeviceChoice::Default, Direction::Input, 44_100, 3, 480);
+    let bench = || {
+        let sim = Sim::new();
+        SimBench {
+            host: HostOf::new(sim.clone()),
+            sim,
+        }
+    };
+    contract::all_scripted(bench, &e);
+}
+
 #[test]
 fn output_and_exclusive_mode_are_refused_before_anything_opens() {
     let sim = Sim::new();
