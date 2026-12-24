@@ -11,7 +11,8 @@
 // The engine is a module without imports. It exports
 //   memory
 //   start(sampleRate)   build it; 0 if it cannot run at that rate
-//   render(frames)      make the next `frames` frames, at most 128
+//   render(frames, ms)  make the next `frames` frames, at most 128. `ms` is Date.now(), for WebRunner::render_quantum_at;
+//                       an engine that does not count late calls leaves it out
 //   output(channel)     where that channel's rendered frames are, as f32; 0 if there is no such channel
 // and, if the page is to show what is heard, the three that aethergate_web::StepAnnouncer answers
 //   next_step()         go to the next step that is about to begin; 0 if there is none
@@ -76,11 +77,12 @@ export class EngineProcessor extends AudioWorkletProcessor {
     const { engine, block } = this;
     const output = outputs[0];
     const length = output[0].length;
+    const now = Date.now(); // a worklet has no finer clock in every browser
     for (let done = 0; done < length; done += block) {
       const frames = Math.min(block, length - done);
       // Taken again each time: the context goes on counting while a node is not connected and is not asked for frames.
       this.lead = currentFrame + done - this.rendered;
-      engine.render(frames);
+      engine.render(frames, now);
       if (this.memory !== engine.memory.buffer) this.look();
       for (let channel = 0; channel < output.length && channel < this.views.length; channel++) {
         const view = this.views[channel];
