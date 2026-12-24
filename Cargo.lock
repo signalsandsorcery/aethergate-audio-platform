@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "aethergate"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "runecraft-core",
  "runecraft-rt",
@@ -12,7 +12,7 @@ dependencies = [
 
 [[package]]
 name = "aethergate-android"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aethergate",
  "ndk-sys",
@@ -20,7 +20,7 @@ dependencies = [
 
 [[package]]
 name = "aethergate-coreaudio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aethergate",
  "runecraft-rt",
@@ -28,7 +28,7 @@ dependencies = [
 
 [[package]]
 name = "aethergate-cpal"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aethergate",
  "cpal",
@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "aethergate-ios"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aethergate",
  "runecraft-core",
@@ -49,7 +49,7 @@ dependencies = [
 
 [[package]]
 name = "aethergate-wasapi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aethergate",
  "runecraft-rt",
@@ -58,7 +58,7 @@ dependencies = [
 
 [[package]]
 name = "aethergate-web"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aethergate",
  "runecraft-core",

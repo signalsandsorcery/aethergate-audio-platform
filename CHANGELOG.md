@@ -1,6 +1,25 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-24)
+
+What behaves differently from 0.1.0:
+
+- A stream whose device changes but is still there ends with `Event::ResetRequest`. It was `Event::Lost`, which now means
+  that the device is gone.
+- `Io::input` of a web output stream is empty. It was a buffer of zeros.
+
+What is new for an app that plays:
+
+- **A stream can go on after a change.** With `OnChange::Recreate` a new rate or a lost default device opens it again behind
+  the same `Stream`. `OnChange::Stop` stays the default.
+- **Headphones that are pulled out do not start the speakers.** `AfterLoss::Hold` holds such a stream, silent, until the app
+  calls `Stream::release_hold`. `aethergate-cpal` does so on macOS and on Windows. On both it opens such an output by its
+  device's id, so another rate in the system's settings opens it again on the same device, with `Event::Regranted`.
+- **A Mac's headphone socket** can be one device with its speaker. `aethergate-coreaudio` holds there too.
+  `aethergate-cpal` does not see such a plug.
+- **`CpalHost::errors_end_streams`** is for a cpal host of your own whose streams are dead after an error, as WASAPI's are.
+
+Everything that has changed:
 
 - Fixed: `aethergate-web` gave the process of an output stream an `Io::input` full of zeros. It is empty now, as the type says,
   and `Counters::input_silent_frames` no longer rises in an app that records nothing.
