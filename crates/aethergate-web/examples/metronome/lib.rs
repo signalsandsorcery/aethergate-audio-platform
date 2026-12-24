@@ -171,10 +171,16 @@ pub extern "C" fn output(channel: usize) -> *const f32 {
     .unwrap_or(std::ptr::null())
 }
 
-/// The audio callback. Allocates nothing.
+/// The audio callback, called at `ms` milliseconds. Allocates nothing.
 #[unsafe(no_mangle)]
-pub extern "C" fn render(frames: usize) {
-    with(|m| m.now += m.runner.render_quantum(frames) as u64);
+pub extern "C" fn render(frames: usize, ms: f64) {
+    with(|m| m.now += m.runner.render_quantum_at(frames, (ms * 1e6) as u64) as u64);
+}
+
+/// Calls that came late so far.
+#[unsafe(no_mangle)]
+pub extern "C" fn late() -> f64 {
+    with(|m| m.runner.counters().read().late as f64).unwrap_or(0.0)
 }
 
 /// Goes to the next beat that begins within 50 ms.

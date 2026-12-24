@@ -27,7 +27,8 @@ fn main() {
         if block == 11_300 {
             metronome::tempo(240.0);
         }
-        metronome::render(128);
+        // Four calls in a row for a device that takes 512 frames at a time.
+        metronome::render(128, (block / 4 * 512) as f64 / 48.0);
         while metronome::next_step() {
             steps += 1;
             last = Some(metronome::step());
@@ -40,5 +41,6 @@ fn main() {
     assert_eq!(steps, 180, "beats");
     assert!(last.is_some_and(|step| (0..4).contains(&step)));
     assert!(clicks_on_their_frames, "a beat was announced late");
+    assert_eq!(metronome::late(), 0.0, "late calls");
     println!("a minute of blocks: {steps} beats announced, {allocations} allocations");
 }

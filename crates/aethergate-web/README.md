@@ -31,6 +31,9 @@ engine.node.connect(context.destination);
 
 - **Example.** [`examples/metronome`](examples/metronome): the engine, its worklet and its page. The top of `lib.rs` says how
   to build and open it. `js/engine-worklet.js` lists the functions an engine exports.
+- **Late calls.** The worklet gives `render` the time of each call. An engine that hands it to `WebRunner::render_quantum_at`
+  has late calls counted in `Counters::late`. A late call is one that comes more than two of the device's periods after the
+  one before; it is often heard as a gap, and not always.
 - **No special headers.** It needs neither a `SharedArrayBuffer` nor a cross-origin isolated page, only `https` or
   `localhost`.
 - **One file.** `ENGINE_WORKLET_JS` and `ENGINE_JS` are the two files as text, for a build that writes a page as one file.

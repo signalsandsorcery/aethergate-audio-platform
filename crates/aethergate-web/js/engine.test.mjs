@@ -25,7 +25,9 @@ function exportsOf(length) {
     at: 0,
     start: () => 1,
     output: (channel) => (channel < 2 ? 1024 * (channel + 1) : 0),
-    render(frames) {
+    times: [],
+    render(frames, ms) {
+      engine.times.push(ms);
       for (const [channel, sign] of [[0, 1], [1, -1]]) {
         const out = new Float32Array(engine.memory.buffer, engine.output(channel), 128);
         for (let i = 0; i < frames; i++) out[i] = sign * (engine.now + i);
@@ -83,6 +85,16 @@ test("the worklet plays every frame once, whatever the quantum, and after the me
       assert.equal(right[i], frame === 0 ? -0 : -frame);
     }
   }
+});
+
+test("the engine gets the time of the browser's call, the same for all its blocks", () => {
+  const engine = exportsOf(300);
+  const worklet = processor(engine);
+  const before = Date.now();
+  play(worklet, 256);
+  assert.equal(engine.times.length, 2);
+  assert.equal(engine.times[0], engine.times[1]);
+  assert.ok(engine.times[0] >= before && engine.times[0] <= Date.now());
 });
 
 test("steps come once, in the context's frames, and are taken back after a change", () => {

@@ -127,6 +127,13 @@ impl Runner {
         self.current.clone()
     }
 
+    /// From now on a call counts as late if it starts more than two periods of `frames` after the one before. For a host
+    /// that does not say its period at the open, such as a browser, where it is found from the calls. The grant is not
+    /// changed, and the process is not told.
+    pub fn set_late_period(&mut self, frames: u32) {
+        self.period_ns = u64::from(frames) * 1_000_000_000 / self.rate;
+    }
+
     /// The hold flag and the rested flag, to hand to the [`crate::Stream`] ([`crate::Stream::regranting`]).
     pub fn held(&self) -> (Arc<AtomicBool>, Arc<AtomicBool>) {
         (self.held.clone(), self.rested.clone())
