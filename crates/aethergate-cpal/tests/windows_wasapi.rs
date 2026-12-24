@@ -9,10 +9,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aethergate::contract::{self, Expect};
-use aethergate::{
-    DeviceChoice, Direction, Granted, Host, Io, OpenRequest, Process, RateMeter, now_ns,
-};
+use aethergate::{DeviceChoice, Direction, Granted, Host, Io, OpenRequest, Process, RateMeter};
 use aethergate_cpal::CpalHost;
+
+/// The clock of [`aethergate::IoTime::device_ns`].
+fn now_ns() -> u64 {
+    runecraft_rt::clock::ticks_to_ns(runecraft_rt::clock::host_ticks())
+}
 
 /// Plays silence.
 struct Silent;
@@ -70,7 +73,7 @@ fn the_real_output_places_its_calls() {
     }
     let host = CpalHost::new();
     let e = Expect::new(DeviceChoice::Default, Direction::Output, 12_345, 64, 480);
-    contract::device_times_are_on_the_shared_clock(&host, &e);
+    contract::device_times_are_on_the_hosts_clock(&host, &e, now_ns);
     let seen = Arc::new(Mutex::new((RateMeter::default(), None)));
     let s = host
         .open(

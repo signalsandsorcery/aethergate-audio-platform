@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::{
     AfterLoss, Configure, DeviceChoice, DeviceId, Direction, Event, EventSink, FLOOR_PERIOD_NS,
-    Granted, Host, HostError, Io, OnChange, OpenError, OpenRequest, Process, Stream, Want, now_ns,
+    Granted, Host, HostError, Io, OnChange, OpenError, OpenRequest, Process, Stream, Want,
 };
 
 /// What the checks may assume about the device a host opens.
@@ -397,6 +397,7 @@ pub fn current_matches_an_open<H: Host>(host: &H, e: &Expect) {
 /// Records its first calls' device times: each one's time, and the clock when the call began.
 struct Placed {
     direction: Direction,
+    now_ns: fn() -> u64,
     seen: Arc<[(AtomicU64, AtomicU64); 16]>,
     calls: Arc<AtomicU64>,
 }
@@ -406,7 +407,7 @@ impl Process for Placed {
     fn process(&mut self, io: &mut Io<'_>) {
         let n = self.calls.load(Ordering::SeqCst);
         if let Some((at, now)) = self.seen.get(n as usize) {
-            now.store(now_ns(), Ordering::SeqCst);
+            now.store((self.now_ns)(), Ordering::SeqCst);
             at.store(io.time.device_ns.unwrap_or(u64::MAX), Ordering::SeqCst);
             self.calls.store(n + 1, Ordering::SeqCst);
         }
@@ -416,21 +417,20 @@ impl Process for Placed {
     }
 }
 
-/// A call's [`crate::IoTime::device_ns`] is on the process's clock ([`now_ns`]) and on the right side of the call: an
-/// output's first frame is heard after it, an input's was captured before it, neither by more than two seconds; and it
-/// never goes back. A backend that does not grant [`Granted::device_time`] gives none.
-pub fn device_times_are_on_the_shared_clock<H: Host>(host: &H, e: &Expect) {
+/// Not in [`all`], because this crate reads no clock of the system: a backend's tests give theirs as `now_ns`
+/// (`runecraft_rt::clock`, in nanoseconds). A call's [`crate::IoTime::device_ns`] is on it and on the right side of the
+/// call: an output's first frame is heard after it, an input's was captured before it, neither by more than two seconds;
+/// and it never goes back. A backend that does not grant [`Granted::device_time`] gives none.
+pub fn device_times_are_on_the_hosts_clock<H: Host>(host: &H, e: &Expect, now_ns: fn() -> u64) {
     /// Two readings of the clock in one call are this close, at the worst.
     const READING_NS: u64 = 5_000_000;
     const FAR_NS: u64 = 2_000_000_000;
     let name = host.name();
-    // The clock runs before the stream opens, so a time counted from the open lies far behind it.
-    now_ns();
-    std::thread::sleep(Duration::from_millis(300));
     let seen: Arc<[(AtomicU64, AtomicU64); 16]> = Arc::default();
     let calls = Arc::new(AtomicU64::new(0));
     let p = Placed {
         direction: e.direction,
+        now_ns,
         seen: seen.clone(),
         calls: calls.clone(),
     };
@@ -453,7 +453,7 @@ pub fn device_times_are_on_the_shared_clock<H: Host>(host: &H, e: &Expect) {
         };
         assert!(
             at + early >= now && at <= now + late,
-            "{name}: a device time on the shared clock, on its side of the call: {at} at {now}"
+            "{name}: a device time on the host's clock, on its side of the call: {at} at {now}"
         );
         assert!(at >= last, "{name}: device times go back: {last}, {at}");
         last = at;
@@ -630,5 +630,4 @@ pub fn all<H: Host>(host: &H, e: &Expect) {
     a_panic_poisons(host, e);
     pauses_and_resumes(host, e);
     current_matches_an_open(host, e);
-    device_times_are_on_the_shared_clock(host, e);
 }

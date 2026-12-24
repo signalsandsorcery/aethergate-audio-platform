@@ -586,6 +586,7 @@ impl CoreAudioHost {
         granted.server_mediated = Some(false);
         // The callback stamps an input call with the device's own capture time (`callback.rs`).
         granted.capture_time = plan.direction == Direction::Input;
+        granted.device_time = true;
         // A device's IOProcs, input and output, run in its one IO cycle on its one IO thread.
         granted.shared_cycle = Some(true);
 

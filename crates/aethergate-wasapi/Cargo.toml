@@ -27,7 +27,6 @@ windows = { version = "=0.62.2", features = [
     "Win32_Security",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
-    "Win32_System_Performance",
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_System_Variant",
@@ -51,4 +50,4 @@ runecraft-rt = { workspace = true, features = ["lab-death"] }
 # - mutant_wasapi_default_move_unseen: the capture loop never looks at the default-moved flag; the default-move tests
 #   must fail.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(mutant_wasapi_device_time_is_the_read)", "cfg(mutant_wasapi_invalidated_always_lost)", "cfg(mutant_wasapi_held_captures)", "cfg(mutant_wasapi_default_move_unseen)", "cfg(mutant_wasapi_privacy_ignored)", "cfg(mutant_wasapi_require_rate_ignored)", "cfg(mutant_wasapi_stall_unchecked)", "cfg(mutant_wasapi_discontinuity_uncounted)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(mutant_wasapi_invalidated_always_lost)", "cfg(mutant_wasapi_held_captures)", "cfg(mutant_wasapi_default_move_unseen)", "cfg(mutant_wasapi_privacy_ignored)", "cfg(mutant_wasapi_require_rate_ignored)", "cfg(mutant_wasapi_stall_unchecked)", "cfg(mutant_wasapi_discontinuity_uncounted)"] }

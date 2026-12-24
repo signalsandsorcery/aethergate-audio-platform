@@ -13,6 +13,9 @@ use aethergate::{
 use aethergate_cpal::{CLOSE_WAIT, CpalHost, STALLED_MS};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
+/// How far ahead of a call the simulated driver says its first frame is played.
+const AHEAD: Duration = Duration::from_millis(30);
+
 /// A device that calls every period, until a test makes it misbehave.
 #[derive(Clone)]
 struct Sim(Arc<State>);
@@ -139,11 +142,10 @@ impl DeviceTrait for Sim {
         let period = Duration::from_secs_f64(f64::from(frames) / f64::from(config.sample_rate));
         let thread = std::thread::spawn(move || {
             let mut buffer = vec![0.0f32; frames as usize * 2];
-            // A stream's own clock, with an origin of its own, and frames heard 25 ms after their call.
-            let callback = cpal::StreamInstant::from_nanos(1_000_000_000_000);
+            let zero = cpal::StreamInstant::ZERO;
             let info = cpal::OutputCallbackInfo::new(cpal::OutputStreamTimestamp {
-                callback,
-                playback: callback + LEAD,
+                callback: zero,
+                playback: zero + AHEAD,
             });
             while !ended.load(Ordering::Acquire) {
                 if !state.paused.load(Ordering::Acquire) && !state.dead.load(Ordering::Acquire) {
@@ -222,44 +224,6 @@ fn open(host: &CpalHost) -> (aethergate::Stream, Arc<AtomicU64>) {
 }
 
 /// Every check a backend must pass, and again on a device that cannot pause.
-/// How long after its call the simulated device's first frame is heard.
-const LEAD: Duration = Duration::from_millis(25);
-
-/// cpal's own distance from the call to the sound, laid on the clock all streams share.
-/// (`--cfg mutant_cpal_device_time_is_the_call` and `--cfg mutant_cpal_device_time_sign` fail this.)
-#[test]
-fn a_calls_first_frame_is_placed_where_cpal_says_it_is_heard() {
-    /// The longest distance seen from inside a call to its frame, in nanoseconds: a late thread only shortens it.
-    struct Ahead(Arc<AtomicU64>, Arc<AtomicU64>);
-    impl Process for Ahead {
-        fn prepare(&mut self, _: &Granted) {}
-        fn process(&mut self, io: &mut Io<'_>) {
-            let at = io.time.device_ns.unwrap_or(0);
-            self.0
-                .fetch_max(at.saturating_sub(aethergate::now_ns()), Ordering::SeqCst);
-            self.1.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-    let (host, _state) = sim();
-    let (ahead, calls) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
-    let process = Ahead(ahead.clone(), calls.clone());
-    let s = host
-        .open(&OpenRequest::new(Direction::Output), Box::new(process))
-        .unwrap();
-    assert!(s.granted().device_time);
-    let end = Instant::now() + Duration::from_secs(10);
-    while calls.load(Ordering::SeqCst) < 10 {
-        assert!(Instant::now() < end, "never called ten times");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    s.close();
-    let ahead = Duration::from_nanos(ahead.load(Ordering::SeqCst));
-    assert!(
-        ahead <= LEAD && ahead > LEAD - Duration::from_millis(5),
-        "{ahead:?}"
-    );
-}
-
 #[test]
 fn the_simulated_device_keeps_the_contract() {
     for cannot_pause in [false, true] {
@@ -270,6 +234,43 @@ fn the_simulated_device_keeps_the_contract() {
             &Expect::new(DeviceChoice::Default, Direction::Output, 7, 64, 256),
         );
     }
+    let (host, _) = sim();
+    let e = Expect::new(DeviceChoice::Default, Direction::Output, 7, 64, 256);
+    contract::device_times_are_on_the_hosts_clock(&host, &e, || {
+        runecraft_rt::clock::ticks_to_ns(runecraft_rt::clock::host_ticks())
+    });
+}
+
+/// The driver's word on when a call is heard reaches the process, on the host's clock, though the driver's own clock is
+/// another one. (`--cfg mutant_cpal_device_time_ignored` fails it.)
+#[test]
+fn a_call_carries_the_time_it_is_heard() {
+    struct Times(mpsc::Sender<(Option<u64>, u64)>);
+    impl Process for Times {
+        fn prepare(&mut self, _: &Granted) {}
+        fn process(&mut self, io: &mut Io<'_>) {
+            let now = runecraft_rt::clock::ticks_to_ns(runecraft_rt::clock::host_ticks());
+            let _ = self.0.send((io.time.device_ns, now));
+        }
+    }
+    let (host, _) = sim();
+    let mut r = OpenRequest::new(Direction::Output);
+    r.role = ThreadClass::Normal;
+    r.period_frames = Want::Require(256);
+    let (tx, times) = mpsc::channel();
+    let stream = host.open(&r, Box::new(Times(tx))).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    stream.close();
+    let mut early: Vec<i64> = times
+        .try_iter()
+        .map(|(heard, now)| heard.expect("the driver told it") as i64 - now as i64)
+        .collect();
+    assert!(early.len() > 3, "{early:?}");
+    let ahead = AHEAD.as_nanos() as i64;
+    assert!(early.iter().all(|e| *e <= ahead), "{early:?}");
+    early.sort_unstable();
+    let usual = early[early.len() / 2];
+    assert!(usual > ahead - 5_000_000, "{early:?}");
 }
 
 /// A sound server that dies says nothing: its device just stops calling. The stream is lost, the app is told once, and the

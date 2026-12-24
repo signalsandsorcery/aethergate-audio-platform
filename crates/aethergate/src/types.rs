@@ -450,16 +450,6 @@ pub const CLOCK_RESET: u32 = 1 << 1;
 /// `IoTime::flags`: [`IoTime::lost_frames`] is an estimate, not the device's own count.
 pub const LOST_ESTIMATED: u32 = 1 << 2;
 
-/// The process's one clock for [`IoTime::device_ns`]: monotonic nanoseconds since the clock's first reading. No
-/// allocation, and no lock after that first reading, which every stream's open makes.
-pub fn now_ns() -> u64 {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START
-        .get_or_init(std::time::Instant::now)
-        .elapsed()
-        .as_nanos() as u64
-}
-
 /// When a callback's audio is: the device's own frame counter and a monotonic time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -469,10 +459,16 @@ pub struct IoTime {
     /// A monotonic time, in nanoseconds: on an input stream, when the call's first frame was captured, where the device
     /// says; otherwise when the call began.
     pub host_ns: u64,
-    /// When the call's first frame is at the device, on [`now_ns`]'s clock: captured (an input stream) or heard (an
-    /// output stream), as far as the system reports the device's latency. Every stream of the process shares that
-    /// clock, so an input frame and an output frame can be placed against each other. `None` when the backend cannot
-    /// say ([`Granted::device_time`]).
+    /// When the call's first frame is at the device, in nanoseconds of the host's monotonic clock
+    /// (`runecraft_rt::clock`), where the device or its driver says: on an output stream, when it will be played; on an
+    /// input stream, when it was captured. `None`: not reported, and `host_ns` is the nearest there is.
+    ///
+    /// CoreAudio's time leaves the device's own latency out ([`Granted::latency`]). Other systems may count some of it
+    /// in, so compare times of one device, not of two.
+    ///
+    /// On Windows, cpal's time for an output is the sound that is waiting in the stream's buffer plus the latency that
+    /// the system names for the stream. Many drivers name 0, so what the driver and the converter add themselves is not
+    /// in it. Only a recording of the output through a cable or a microphone shows that part.
     pub device_ns: Option<u64>,
     /// Input frames lost since the previous call.
     pub lost_frames: u64,
@@ -492,9 +488,9 @@ impl IoTime {
         }
     }
 
-    /// The same time, its first frame being at the device at `ns` on [`now_ns`]'s clock.
-    pub fn at_device(mut self, ns: u64) -> IoTime {
-        self.device_ns = Some(ns);
+    /// The same time, with the moment the first frame is at the device ([`IoTime::device_ns`]).
+    pub fn at_device(mut self, ns: Option<u64>) -> IoTime {
+        self.device_ns = ns;
         self
     }
 

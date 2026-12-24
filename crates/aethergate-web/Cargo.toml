@@ -16,3 +16,17 @@ aethergate.workspace = true
 
 [dev-dependencies]
 runecraft-core.workspace = true
+
+# Its guarded allocator counts for the test below. It does not build for the browser.
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+runecraft-rt.workspace = true
+
+# A web page's engine: build it for wasm32-unknown-unknown.
+[[example]]
+name = "metronome"
+path = "examples/metronome/lib.rs"
+crate-type = ["cdylib"]
+
+[[test]]
+name = "worklet_allocations"
+harness = false

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use aethergate::runner::{Reopen, Runner, Standing, recreate_or_break};
 use aethergate::{
     Counters, DISCONTINUITY, DeviceId, Direction, Event, Granted, IoTime, LOST_ESTIMATED,
-    OpenError, OpenRequest, RoleReport, ThreadClass, now_ns,
+    OpenError, OpenRequest, RoleReport, ThreadClass,
 };
 
 use crate::api::{
@@ -416,7 +416,7 @@ impl<'f> Loop<'f> {
         runner: &mut Runner,
         counters: &Counters,
     ) -> Result<bool, ApiError> {
-        let (frames, flags, position, qpc, captured) = {
+        let (frames, flags, position, qpc) = {
             let Some(p) = cap.next()? else {
                 return Ok(false);
             };
@@ -427,25 +427,10 @@ impl<'f> Loop<'f> {
             } else {
                 to_f32(self.format, p.data, &mut self.buf[..samples]);
             }
-            (
-                frames,
-                p.flags,
-                p.device_position,
-                p.qpc_100ns,
-                now_ns().saturating_sub(p.age_100ns.saturating_mul(100)),
-            )
+            (frames, p.flags, p.device_position, p.qpc_100ns)
         };
         cap.release(frames as u32)?;
-        let mut time = self.s.time(frames as u64, flags, position, qpc);
-        // A packet whose times the system marks unreliable has none. `--cfg mutant_wasapi_device_time_is_the_read`
-        // gives the time the packet was read: the device-time test fails.
-        if flags & FLAG_TIMESTAMP_ERROR == 0 {
-            time = time.at_device(if cfg!(mutant_wasapi_device_time_is_the_read) {
-                now_ns()
-            } else {
-                captured
-            });
-        }
+        let time = self.s.time(frames as u64, flags, position, qpc);
         if time.flags & DISCONTINUITY != 0 && !cfg!(mutant_wasapi_discontinuity_uncounted) {
             Counters::bump(&counters.input_discontinuities);
         }
@@ -523,6 +508,9 @@ impl State {
             position
         };
         self.expected = Some(at + frames);
-        IoTime::new(at, qpc_100ns.saturating_mul(100), out).after_losing(lost)
+        let captured = qpc_100ns.saturating_mul(100);
+        IoTime::new(at, captured, out)
+            .at_device((!ts_error).then_some(captured))
+            .after_losing(lost)
     }
 }

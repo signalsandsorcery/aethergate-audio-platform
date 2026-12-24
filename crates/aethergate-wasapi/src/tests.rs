@@ -106,9 +106,6 @@ impl Sim {
     }
 }
 
-/// How long before it is read a simulated packet was captured: 25 ms.
-const AGE_100NS: u64 = 250_000;
-
 struct SimCapture {
     dev: Arc<Dev>,
     shape: Shape,
@@ -194,7 +191,6 @@ impl Capture for SimCapture {
             flags: p.flags,
             device_position: p.position,
             qpc_100ns: p.position * 10_000_000 / u64::from(self.shape.rate),
-            age_100ns: AGE_100NS,
         }))
     }
     fn release(&mut self, _frames: u32) -> Result<(), ApiError> {
@@ -311,40 +307,33 @@ fn the_generic_contract_holds() {
     contract::all(&host, &e);
 }
 
-/// A packet is placed when it was captured, not when it was read. (`--cfg mutant_wasapi_device_time_is_the_read` fails
-/// this.)
+/// A call's device time is the packet's own capture time, not when it was read.
 #[test]
 fn a_packets_first_frame_is_placed_when_it_was_captured() {
-    /// The shortest distance seen back from a call to its first frame: a late thread only lengthens it.
-    struct Behind(Arc<AtomicU64>, Arc<AtomicU64>);
-    impl Process for Behind {
-        fn prepare(&mut self, _: &Granted) {}
+    /// Counts the calls whose device time is not the simulated packet's, which is its position's.
+    struct Placed(Arc<AtomicU64>, Arc<AtomicU64>, u64);
+    impl Process for Placed {
+        fn prepare(&mut self, g: &Granted) {
+            self.2 = u64::from(g.rate);
+        }
         fn process(&mut self, io: &mut Io<'_>) {
-            let at = io.time.device_ns.unwrap_or(0);
-            self.0
-                .fetch_min(aethergate::now_ns().saturating_sub(at), Ordering::SeqCst);
+            let captured = io.time.device_frame * 10_000_000 / self.2 * 100;
+            self.0.fetch_add(
+                u64::from(io.time.device_ns != Some(captured)),
+                Ordering::SeqCst,
+            );
             self.1.fetch_add(1, Ordering::SeqCst);
         }
     }
     let host = HostOf::new(Sim::new());
-    // The packets are 25 ms old: the shared clock must be older.
-    aethergate::now_ns();
-    std::thread::sleep(Duration::from_millis(50));
-    let (behind, calls) = (
-        Arc::new(AtomicU64::new(u64::MAX)),
-        Arc::new(AtomicU64::new(0)),
-    );
+    let (wrong, calls) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
     let s = host
-        .open(&input(), Box::new(Behind(behind.clone(), calls.clone())))
+        .open(&input(), Box::new(Placed(wrong.clone(), calls.clone(), 1)))
         .unwrap();
     assert!(s.granted().device_time);
     until("ten calls", || calls.load(Ordering::SeqCst) >= 10);
     s.close();
-    let behind = behind.load(Ordering::SeqCst) / 100;
-    assert!(
-        (AGE_100NS..AGE_100NS + 50_000).contains(&behind),
-        "{behind}"
-    );
+    assert_eq!(wrong.load(Ordering::SeqCst), 0);
 }
 
 /// The simulated endpoints, as the contract's scripted checks drive them.

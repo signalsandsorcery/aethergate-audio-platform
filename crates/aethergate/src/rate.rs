@@ -2,7 +2,7 @@
 
 use crate::{CLOCK_RESET, IoTime, LOST_ESTIMATED};
 
-/// Measures a device's rate against [`crate::now_ns`]'s clock: the straight line through its calls'
+/// Measures a device's rate against the host's clock: the straight line through its calls'
 /// ([`IoTime::device_ns`], [`IoTime::device_frame`]) points. Fixed size and allocation-free, so it can be fed inside
 /// `process`; it needs [`crate::Granted::device_time`].
 #[derive(Clone, Copy, Debug, Default)]
@@ -94,7 +94,7 @@ mod tests {
             } else {
                 (x >> 33) % (2 * jitter_ns)
             };
-            m.add(&IoTime::new(frame, 0, 0).at_device(at + off));
+            m.add(&IoTime::new(frame, 0, 0).at_device(Some(at + off)));
         }
         m
     }
@@ -130,9 +130,9 @@ mod tests {
         // The device restarts at frame 0, at half the rate.
         for n in 0..100u64 {
             let flags = if n == 0 { CLOCK_RESET } else { 0 };
-            m.add(&IoTime::new(n * 480, 0, flags).at_device(5_000_000_000 + n * 10_000_000));
+            m.add(&IoTime::new(n * 480, 0, flags).at_device(Some(5_000_000_000 + n * 10_000_000)));
             m.add(&IoTime::new(77, 0, 0));
-            m.add(&IoTime::new(77, 0, LOST_ESTIMATED).at_device(1));
+            m.add(&IoTime::new(77, 0, LOST_ESTIMATED).at_device(Some(1)));
         }
         assert!((m.rate().unwrap().hz - 48_000.0).abs() < 0.001, "{m:?}");
     }

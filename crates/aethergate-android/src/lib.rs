@@ -1725,9 +1725,12 @@ mod tests {
         let done_cb = Arc::clone(&done);
         let owner_cb_ref = Arc::clone(&current_owner);
 
+        // The race starts once the callback's thread runs: on a busy machine the opens could be over before it had a turn.
+        let (running, started) = std::sync::mpsc::channel();
         let cb_thread = std::thread::spawn(move || {
             let mut buf = vec![0.0f32; 256 * 2];
             let mut iters = 0u64;
+            running.send(()).expect("the test waits");
             while !done_cb.load(Ordering::Acquire) {
                 if let Some(shared) = owner_cb_ref.lock().unwrap().as_ref().cloned()
                     && let Ok(mut g) = shared.lock()
@@ -1743,8 +1746,8 @@ mod tests {
                 iters += 1;
                 std::thread::yield_now();
             }
-            assert!(iters > 0);
         });
+        started.recv().expect("the callback's thread runs");
 
         for i in 0..500usize {
             let s = adapter

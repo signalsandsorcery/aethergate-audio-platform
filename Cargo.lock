@@ -43,6 +43,8 @@ name = "aethergate-ios"
 version = "0.1.0"
 dependencies = [
  "aethergate",
+ "runecraft-core",
+ "runecraft-rt",
 ]
 
 [[package]]
@@ -60,6 +62,7 @@ version = "0.1.0"
 dependencies = [
  "aethergate",
  "runecraft-core",
+ "runecraft-rt",
 ]
 
 [[package]]
