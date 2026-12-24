@@ -71,6 +71,8 @@ pub struct Runner {
     channels: usize,
     max_frames: usize,
     period_ns: u64,
+    /// Frames a second, never 0.
+    rate: u64,
     last_start_ns: Option<u64>,
     counters: Arc<Counters>,
     stopped: Arc<AtomicBool>,
@@ -104,6 +106,7 @@ impl Runner {
             channels: usize::from(granted.channels),
             max_frames: granted.max_frames_per_call as usize,
             period_ns: u64::from(granted.period_frames) * 1_000_000_000 / rate,
+            rate,
             last_start_ns: None,
             counters: Arc::new(Counters::default()),
             stopped: Arc::new(AtomicBool::new(false)),
@@ -124,6 +127,13 @@ impl Runner {
         self.current.clone()
     }
 
+    /// From now on a call counts as late if it starts more than two periods of `frames` after the one before. For a host
+    /// that does not say its period at the open, such as a browser, where it is found from the calls. The grant is not
+    /// changed, and the process is not told.
+    pub fn set_late_period(&mut self, frames: u32) {
+        self.period_ns = u64::from(frames) * 1_000_000_000 / self.rate;
+    }
+
     /// The hold flag and the rested flag, to hand to the [`crate::Stream`] ([`crate::Stream::regranting`]).
     pub fn held(&self) -> (Arc<AtomicBool>, Arc<AtomicBool>) {
         (self.held.clone(), self.rested.clone())
@@ -142,6 +152,7 @@ impl Runner {
         self.channels = usize::from(granted.channels);
         self.max_frames = granted.max_frames_per_call as usize;
         self.period_ns = u64::from(granted.period_frames) * 1_000_000_000 / rate;
+        self.rate = rate;
         self.last_start_ns = None;
         // `--cfg mutant_regrant_no_clock_reset` drops the flags: the recreate test fails.
         self.reset_next = !cfg!(mutant_regrant_no_clock_reset);
@@ -259,6 +270,15 @@ impl Runner {
                 time: IoTime {
                     device_frame: time.device_frame + done as u64,
                     host_ns: time.host_ns,
+                    // `--cfg mutant_runner_split_one_time` gives every part the first part's: the split test fails.
+                    device_ns: time.device_ns.map(|ns| {
+                        let before = if cfg!(mutant_runner_split_one_time) {
+                            0
+                        } else {
+                            done as u64
+                        };
+                        ns + before * 1_000_000_000 / self.rate
+                    }),
                     // Told once, with the first part of a split call.
                     lost_frames: if done == 0 { time.lost_frames } else { 0 },
                     flags,
@@ -339,8 +359,10 @@ pub struct RunnerControl {
 
 impl RunnerControl {
     /// A change that arrives while a recreate runs: kept, the latest wins, for the running recreate to take. False
-    /// (nothing kept) when no recreate is running.
-    pub(crate) fn defer(&self, event: Event) -> bool {
+    /// (nothing kept) when no recreate is running; the caller then starts one ([`recreate_or_break`]) on a thread
+    /// that may block. Call it on the thread the OS's notices arrive on, never on the audio thread: it takes a lock,
+    /// held only while the event is stored.
+    pub fn defer(&self, event: Event) -> bool {
         if !self.recreating.load(Ordering::Acquire) {
             return false;
         }
@@ -779,9 +801,39 @@ mod tests {
         IoTime {
             device_frame: 0,
             host_ns: ns,
+            device_ns: None,
             lost_frames: 0,
             flags: 0,
         }
+    }
+
+    /// Each part of a split delivery carries the time of its own first frame at the device (`--cfg
+    /// mutant_runner_split_one_time` fails this); without one it carries none.
+    #[test]
+    fn a_split_delivery_keeps_each_parts_time_at_the_device() {
+        struct Times(std::sync::mpsc::Sender<Option<u64>>);
+        impl Process for Times {
+            fn prepare(&mut self, _: &Granted) {}
+            fn process(&mut self, io: &mut Io<'_>) {
+                self.0.send(io.time.device_ns).unwrap();
+            }
+        }
+        let (tx, times) = std::sync::mpsc::channel();
+        let g = granted(256);
+        let mut r = Runner::new(Box::new(Times(tx)), &g, None);
+        r.run(600, &mut [0.0; 1200], &[], t(7).at_device(Some(1_000_000)));
+        r.run(256, &mut [0.0; 512], &[], t(8));
+        let times: Vec<_> = times.try_iter().collect();
+        let part = 256 * 1_000_000_000 / 48_000;
+        assert_eq!(
+            times,
+            [
+                Some(1_000_000),
+                Some(1_000_000 + part),
+                Some(1_000_000 + 2 * part),
+                None
+            ]
+        );
     }
 
     /// An oversized delivery is split into calls within the grant (`--cfg mutant_runner_no_split` fails this).

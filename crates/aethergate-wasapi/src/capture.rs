@@ -507,6 +507,9 @@ impl State {
             position
         };
         self.expected = Some(at + frames);
-        IoTime::new(at, qpc_100ns.saturating_mul(100), out).after_losing(lost)
+        let captured = qpc_100ns.saturating_mul(100);
+        IoTime::new(at, captured, out)
+            .at_device((!ts_error).then_some(captured))
+            .after_losing(lost)
     }
 }

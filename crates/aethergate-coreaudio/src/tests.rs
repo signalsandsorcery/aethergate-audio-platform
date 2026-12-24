@@ -560,6 +560,7 @@ fn an_input_gives_its_channels_times_and_latency() {
             runecraft_rt::clock::ticks_to_ns(1_000 + time.device_frame),
             "when it was captured"
         );
+        assert_eq!(time.device_ns, Some(time.host_ns));
         for (k, frame) in block.chunks(channels.into()).enumerate() {
             let want: Vec<f32> = first.iter().map(|c| c + k as f32 / 1024.0).collect();
             assert_eq!(frame, want);

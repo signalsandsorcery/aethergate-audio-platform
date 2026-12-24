@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- `aethergate-web`: calls that come late are counted in a browser. `WebRunner::render_quantum_at` takes the time of the call,
+  finds the device's period from the calls, and `Counters::late` rises as it does elsewhere; one hold can count twice in
+  WebKit, which rests after it has caught up. `render_quantum` is unchanged: it makes its time from the frames, and by that
+  no call is late. `js/engine-worklet.js` gives the engine's `render` the
+  time as a second argument, which an engine can leave out. `WebRunner::counters` gives the counters out.
+- `Runner::set_late_period`: the period that `Counters::late` goes by, for a host that learns it after the open.
+- `aethergate-web`: a ready AudioWorklet for an engine compiled to WebAssembly (`js/engine-worklet.js`), and the page's side
+  of it (`js/engine.js`): `openEngine`, and `heard()` for the step that is at the loudspeaker now. `StepAnnouncer` finds the
+  frame each step begins on. `ENGINE_WORKLET_JS` and `ENGINE_JS` are the scripts as text. Example `metronome`.
+- `IoTime::device_ns`: when a call's first frame is played or was captured, on the host's clock, where the device or its
+  driver says. `aethergate-cpal` hands over the driver's queue, which it dropped before; `aethergate-coreaudio` and
+  `aethergate-wasapi` the device's own time. `None` elsewhere. `host_ns` and `Granted::capture_time` are unchanged.
+- `aethergate-cpal`: a recording that lost sound says how much. After an overrun the next call's `IoTime::lost_frames` is the
+  time that is missing, marked `LOST_ESTIMATED`, `device_frame` moves on by it, and `Counters::input_discontinuities` counts
+  it. Before, only `DISCONTINUITY` was set and the frame counter went on as if nothing were missing.
+- `aethergate-ios`: `Counters::starved` counts the times the device's clock went on past the frames it was given. It was
+  always 0 before.
 - Fixed: a panic in `process` was counted before the stream was marked poisoned, so a reader that saw
   `Counters::panics` rise could still read `Stream::is_poisoned() == false` for a moment. The flag is now set and the
   rest of the block zeroed before the panic is counted.
@@ -22,6 +39,27 @@
   default, is still there, or went away). Several notices of one move make one recreate. A notice that arrives before
   the loss of the device that caused it is read as that loss, so `AfterLoss::Hold` holds whichever notice the OS posts
   first.
+- `aethergate-ios`: the recreate wiring, in `aethergate_ios::recreate`. `action_for` reads an `AVAudioSession` notice
+  for a stream: a route whose device went away, or a media services reset, is `Event::Lost`; any other route change is
+  an `Event::Changed` when the rate, channel count or IO buffer differs from the grant, and nothing when they are the
+  same; an interruption pauses and resumes the same unit and is never a recreate. `recreate::open` runs a stream over a
+  `RemoteIo` (the `AudioUnit` and session calls a binding supplies), with `Notices::post` for the binding's
+  notification observers, which never blocks the thread a notice arrives on. A change that arrives during an
+  interruption waits for the resume. Each start of a unit gets its own `Render`, so a late call from a unit that was
+  stopped, replaced or closed is given silence and counted (`Opened::stale_calls`).
+- `aethergate-ios` plays: `IosHost::open` opens a `RemoteIO` output unit under an `AVAudioSession` in the playback
+  category, and every stream runs through `recreate::open`. Output only, stereo, at the session's own rate: a unit
+  that would resample is refused before a callback is admitted. The callback takes no lock and allocates nothing; a
+  close waits for the callbacks inside. The session's interruption, route change and media services reset
+  notifications reach every open stream; `Stream::resume` (Play) also ends an interruption the OS left standing, and
+  a start after a pause or an interruption carries no clock flag. `Host::watch`, input and choosing the buffer size
+  are not there yet; off iOS every open is refused. Two probes build an app around it (`probes/ios-output` runs
+  `contract::all`; `probes/ios-lifecycle` runs pause, resume and another app taking the session). Run in the iOS
+  simulator only (iPhone 16, iOS 18.2, on 2026-12-22), never on a device.
+- `aethergate-coreaudio`: the example `silent_check` runs `contract::all`, two seconds of callback cadence, pause and
+  resume, close and 20 open and close cycles on the real default output and writes only zeros, so nothing is heard.
+- `runner::RunnerControl::defer` is public, so a backend's notification thread can hand a change to a recreate that is
+  already running without blocking.
 - `aethergate-cpal` recreates: an `OnChange::Recreate` stream whose device is still listed after cpal ended its
   stream (a rate or format change) is opened again on it, and one on the system default follows the default when it
   moves or its device is lost, by `runner::recreate_or_break`. The device is stopped, looked up, negotiated and opened
@@ -44,8 +82,8 @@
   device. A stream that ends with its device still listed asks for a reset and one whose device is gone is lost; a stream
   held after a lost default is not called, and a held input's new device is not started, until the hold is released.
 - `RoleReport::Pending` and `Change::Role`: a grant reported before its thread's first call says `Pending`, never a
-  guess (every `Event::Regranted` of the cpal and WASAPI backends, and a cpal open whose first call is late). When the first call has
-  settled the thread's class, `Stream::grant` reads it and one `Event::Changed` with `Change::Role` announces it
+  guess (every `Event::Regranted` of the cpal and WASAPI backends, and a cpal open whose first call is late). When the
+  first call has settled the thread's class, `Stream::grant` reads it and one `Event::Changed` with `Change::Role` announces it
   (`runner::RunnerControl::settle_role`).
 - `DeviceInfo::default_for`: the directions a device is the host's default for (CoreAudio and the fake host), so a
   duplex device that is the default output beside another default input is told apart without opening anything.

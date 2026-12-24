@@ -354,6 +354,7 @@ impl Host for FakeHost {
                     let time = IoTime {
                         device_frame: (n - 1) * frames as u64,
                         host_ns: t0.elapsed().as_nanos() as u64,
+                        device_ns: None,
                         lost_frames: 0,
                         flags: 0,
                     };
@@ -513,6 +514,7 @@ impl FakeDriver {
         let time = IoTime {
             device_frame: self.device_frame,
             host_ns: self.started.elapsed().as_nanos() as u64,
+            device_ns: None,
             lost_frames: 0,
             flags: 0,
         };
@@ -698,6 +700,7 @@ impl Offline {
         let time = IoTime {
             device_frame: self.frame,
             host_ns: 0,
+            device_ns: None,
             lost_frames: 0,
             flags: 0,
         };

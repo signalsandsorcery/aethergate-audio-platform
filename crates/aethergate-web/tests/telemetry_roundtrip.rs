@@ -2,7 +2,7 @@
 //! + `WebRunner` with `runecraft_core::meter::MeterSnapshotRing`.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
 use aethergate::{Granted, Io, Process};
@@ -64,10 +64,13 @@ fn sab_transport_and_meter_snapshot_ring_roundtrip() {
     let sab = Arc::new(SabTransportRing::new(quantum * channels * 16));
     let meters = Arc::new(MeterSnapshotRing::new(32));
     let done = Arc::new(AtomicBool::new(false));
+    // Quanta the reader has taken from both rings.
+    let taken = Arc::new(AtomicUsize::new(0));
 
     let sab_reader = Arc::clone(&sab);
     let meters_reader = Arc::clone(&meters);
     let done_reader = Arc::clone(&done);
+    let taken_reader = Arc::clone(&taken);
 
     let consumer = thread::spawn(move || {
         let mut audio_out = Vec::with_capacity(total_quanta * quantum * channels);
@@ -82,6 +85,8 @@ fn sab_transport_and_meter_snapshot_ring_roundtrip() {
             while let Some(snap) = meters_reader.pop() {
                 snapshots.push(snap);
             }
+            let whole = (audio_out.len() / (quantum * channels)).min(snapshots.len());
+            taken_reader.store(whole, Ordering::Release);
             if done_reader.load(Ordering::Acquire)
                 && audio_out.len() == total_quanta * quantum * channels
                 && snapshots.len() == total_quanta
@@ -101,7 +106,12 @@ fn sab_transport_and_meter_snapshot_ring_roundtrip() {
     let mut web = WebRunner::new(Box::new(proc), rate, channels as u16, quantum as u32);
 
     let mut expected_audio = Vec::with_capacity(total_quanta * quantum * channels);
-    for _ in 0..total_quanta {
+    for sent in 0..total_quanta {
+        // Wait for the reader when it is half a ring behind. An overflow would panic inside the callback, where it is
+        // caught and the samples are lost, and the reader would then wait for them for ever.
+        while sent - taken.load(Ordering::Acquire) >= 8 {
+            thread::yield_now();
+        }
         assert_eq!(web.render_quantum(quantum), quantum);
         let ch0 = web.planar_out_channel(0, quantum).unwrap();
         let ch1 = web.planar_out_channel(1, quantum).unwrap();

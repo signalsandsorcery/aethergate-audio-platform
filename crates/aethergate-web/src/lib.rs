@@ -4,15 +4,33 @@
 //! fixed-size blocks (128 frames per render quantum). There are no OS threads, no `Instant`, and (under
 //! `panic = "abort"`) no unwind catching. `WebRunner` adapts any `aethergate::Process` into a pre-allocated
 //! planar/interleaved WASM buffer bridge that `worklet.js` can call with zero allocations per block.
+//!
+//! For an engine that runs in the worklet itself there is a ready worklet and its page side: [`ENGINE_WORKLET_JS`] and
+//! [`ENGINE_JS`], with [`StepAnnouncer`] for showing what is heard. The example `metronome` uses all three.
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 #![deny(clippy::print_stderr, clippy::print_stdout)]
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use aethergate::runner::{Runner, RunnerControl};
-use aethergate::{DeviceId, Direction, Granted, IoTime, Process, SampleFormat};
+use aethergate::{Counters, DeviceId, Direction, Granted, IoTime, Process, SampleFormat};
+
+mod period;
+mod steps;
+
+use period::PeriodFinder;
+pub use steps::StepAnnouncer;
+
+/// `js/engine-worklet.js`: runs an engine compiled to WebAssembly in an `AudioWorkletProcessor`. The text of an ES
+/// module, for a build that puts it into its page: your own worklet can follow it in the same module.
+pub const ENGINE_WORKLET_JS: &str = include_str!("../js/engine-worklet.js");
+
+/// `js/engine.js`: opens that worklet from the page, and says which step is heard now. The text of an ES
+/// module; in a `<script type="module">` of its own it leaves `aethergate.engine` for the scripts after it.
+pub const ENGINE_JS: &str = include_str!("../js/engine.js");
 
 /// Transport mode used between the main/worker thread and the `AudioWorklet`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +50,8 @@ pub struct WebRunner {
     max_frames: usize,
     sample_rate: u32,
     rendered_frames: u64,
+    /// Set by the first call that comes with its time.
+    period: Option<PeriodFinder>,
     interleaved_in: Vec<f32>,
     interleaved_out: Vec<f32>,
     planar_out: Vec<f32>,
@@ -66,15 +86,21 @@ impl WebRunner {
             max_frames: mf as usize,
             sample_rate: sample_rate.max(1),
             rendered_frames: 0,
+            period: None,
             interleaved_in: vec![0.0; buf_len],
             interleaved_out: vec![0.0; buf_len],
             planar_out: vec![0.0; buf_len],
         }
     }
 
-    /// Control handle for pausing, resuming, or reading counters from outside the callback.
+    /// Control handle for pausing and resuming from outside the callback.
     pub fn control(&self) -> &RunnerControl {
         &self.control
+    }
+
+    /// The counters: calls, late calls, panics.
+    pub fn counters(&self) -> Arc<Counters> {
+        self.runner.counters()
     }
 
     /// Returns a mutable slice for planar channel `ch` of the output buffer (`len == max_frames`).
@@ -97,15 +123,54 @@ impl WebRunner {
 
     /// Runs one `AudioWorklet` render quantum of `frames` (`<= max_frames`), de-interleaving into `planar_out`.
     ///
+    /// The time it gives the process is worked out from the frames rendered so far. By that clock no call is ever late:
+    /// use [`WebRunner::render_quantum_at`] to have late calls counted.
+    ///
     /// Allocates nothing and takes no lock.
     pub fn render_quantum(&mut self, frames: usize) -> usize {
+        let now_ns =
+            (self.rendered_frames as u128 * 1_000_000_000 / u128::from(self.sample_rate)) as u64;
+        self.render(frames, now_ns)
+    }
+
+    /// [`WebRunner::render_quantum`] for a call that began at `host_ns`, in nanoseconds from any fixed moment. In a
+    /// worklet that is `Date.now() * 1e6`. The process gets it as [`IoTime::host_ns`], and calls that come late count in
+    /// `Counters::late`.
+    ///
+    /// A call is late if it begins more than two periods of the device after the one before. A browser does not say what
+    /// that period is; it is found from the calls, which come in groups of one period each. Until 16 groups have come,
+    /// and for a device whose period is longer, it is taken to be 8,192 frames.
+    ///
+    /// The time while a context is suspended counts as one late call, unless `control().set_paused(false)` is called when
+    /// it goes on. Give the time with every call or with none.
+    ///
+    /// Allocates nothing and takes no lock.
+    pub fn render_quantum_at(&mut self, frames: usize, host_ns: u64) -> usize {
+        let n = frames.min(self.max_frames);
+        if n == 0 {
+            return 0;
+        }
+        if self.period.is_none() {
+            self.runner.set_late_period(PeriodFinder::UNKNOWN);
+        }
+        let finder = self
+            .period
+            .get_or_insert_with(|| PeriodFinder::new(self.sample_rate));
+        let found = finder.call(n as u32, host_ns);
+        let rendered = self.render(n, host_ns);
+        // For the calls after this one: the one that ended the group is judged by what was known before it.
+        if let Some(period) = found {
+            self.runner.set_late_period(period);
+        }
+        rendered
+    }
+
+    fn render(&mut self, frames: usize, now_ns: u64) -> usize {
         let n = frames.min(self.max_frames);
         if n == 0 {
             return 0;
         }
         let samples = n * self.channels;
-        let now_ns =
-            (self.rendered_frames as u128 * 1_000_000_000 / u128::from(self.sample_rate)) as u64;
         let time = IoTime::new(self.rendered_frames, now_ns, 0);
         self.runner.run(
             n,
@@ -353,5 +418,63 @@ mod tests {
         assert_eq!(runner.interleaved_in.capacity(), cap_in);
         assert_eq!(runner.interleaved_out.capacity(), cap_out);
         assert_eq!(runner.planar_out.capacity(), cap_planar);
+    }
+
+    /// Calls as a browser makes them for a device that takes `quanta` × 128 frames at a time, with a clock of whole
+    /// milliseconds. `gap_ms` is how much later than due the group number `gap_at` comes; the device catches up after it.
+    fn late_calls(quanta: u64, gap_at: u64, gap_ms: u64, with_time: bool) -> u64 {
+        let mut runner = WebRunner::new(Box::new(Tone(0.25)), 48_000, 2, 128);
+        for group in 0..2_000 {
+            let due = 1_700_000_000_000 + group * quanta * 128 / 48;
+            let behind = if group < gap_at { 0 } else { gap_ms };
+            // It stays behind only as long as the missing time lasts.
+            let from_gap = group.saturating_sub(gap_at) * quanta * 128 / 48;
+            let now_ms = due + behind.saturating_sub(from_gap);
+            for _ in 0..quanta {
+                let rendered = if with_time {
+                    runner.render_quantum_at(128, now_ms * 1_000_000)
+                } else {
+                    runner.render_quantum(128)
+                };
+                assert_eq!(rendered, 128);
+            }
+        }
+        runner.counters().read().late
+    }
+
+    #[test]
+    fn a_late_call_is_counted_and_the_rests_between_groups_are_not() {
+        for quanta in [1u64, 2, 3, 4, 8, 16, 32] {
+            let period_ms = (quanta * 128).div_ceil(48);
+            assert_eq!(late_calls(quanta, 1_000, 0, true), 0, "{quanta} on time");
+            assert_eq!(
+                late_calls(quanta, 1_000, 2 * period_ms + 2, true),
+                1,
+                "{quanta} late"
+            );
+        }
+        // The clock made of frames cannot see it: this is what was wrong in a browser.
+        assert_eq!(late_calls(4, 1_000, 500, false), 0);
+    }
+
+    #[test]
+    fn a_long_silence_counts_before_the_period_is_known() {
+        assert_eq!(late_calls(4, 3, 300, true), 0);
+        assert_eq!(late_calls(4, 3, 400, true), 1);
+    }
+
+    #[test]
+    fn the_period_follows_another_device() {
+        let mut finder = PeriodFinder::new(48_000);
+        let (mut now, mut period) = (0, None);
+        for (quanta, groups) in [(4u64, 300), (16, 600), (2, 600)] {
+            for _ in 0..groups {
+                now += quanta * 128 * 1_000_000_000 / 48_000;
+                for _ in 0..quanta {
+                    period = finder.call(128, now).or(period);
+                }
+            }
+            assert_eq!(period.map(u64::from), Some(quanta * 128));
+        }
     }
 }

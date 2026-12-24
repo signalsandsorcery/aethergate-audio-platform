@@ -42,6 +42,8 @@ struct Callback {
     runner_poisoned: Arc<AtomicBool>,
     poisoned: Arc<AtomicBool>,
     first: bool,
+    /// When the stream was opened: the origin of each call's time.
+    opened: Instant,
 }
 
 struct Context {
@@ -136,6 +138,7 @@ impl AAudioBackend for NativeBackend {
             counters,
             poisoned,
             first: true,
+            opened: Instant::now(),
         };
         if native
             .context()
@@ -390,7 +393,7 @@ unsafe extern "C" fn error_callback(
 }
 
 unsafe extern "C" fn data_callback(
-    _stream: *mut ffi::AAudioStream,
+    stream: *mut ffi::AAudioStream,
     user: *mut c_void,
     data: *mut c_void,
     frames: i32,
@@ -421,9 +424,11 @@ unsafe extern "C" fn data_callback(
                 callback.runner.prime(output);
                 callback.first = false;
             }
+            // When the call began, so that the runner can tell a late one.
+            let now = callback.opened.elapsed().as_nanos() as u64;
             callback
                 .runner
-                .run(frames, output, &[], IoTime::new(callback.frame, 0, 0));
+                .run(frames, output, &[], IoTime::new(callback.frame, now, 0));
             callback.frame = callback.frame.saturating_add(frames as u64);
             for (to, from) in [
                 (
@@ -431,11 +436,18 @@ unsafe extern "C" fn data_callback(
                     &callback.runner_counters.callbacks,
                 ),
                 (&callback.counters.frames, &callback.runner_counters.frames),
+                (&callback.counters.late, &callback.runner_counters.late),
                 (&callback.counters.panics, &callback.runner_counters.panics),
                 (&callback.counters.primes, &callback.runner_counters.primes),
             ] {
                 to.store(from.load(Ordering::Relaxed), Ordering::Relaxed);
             }
+            // SAFETY: the stream of this call; the documentation allows this read inside a callback.
+            let ran_dry = unsafe { ffi::AAudioStream_getXRunCount(stream) };
+            callback
+                .counters
+                .starved
+                .store(ran_dry.max(0) as u64, Ordering::Relaxed);
             !callback.runner_poisoned.load(Ordering::Acquire) || {
                 callback.poisoned.store(true, Ordering::Release);
                 false

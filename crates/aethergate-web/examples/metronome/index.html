@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Metronome</title>
+<style>
+  body { font: 1.1rem system-ui, sans-serif; max-width: 30rem; margin: 3rem auto; padding: 0 1rem; }
+  #beats { display: flex; gap: 1rem; margin: 2rem 0; }
+  #beats i { flex: 1; aspect-ratio: 1; border-radius: 50%; background: #ccd; }
+  #beats i.on { background: #d33; }
+  button, input { font: inherit; }
+</style>
+<h1>Metronome</h1>
+<button id="play">Start</button>
+<label>Tempo <input id="tempo" type="number" min="30" max="300" value="120"></label>
+<div id="beats"><i></i><i></i><i></i><i></i></div>
+<p id="says" role="status"></p>
+<script type="module">
+  import { openEngine } from '../../js/engine.js';
+
+  const WASM = '../../../../target/wasm32-unknown-unknown/release/examples/metronome.wasm';
+  const [play, tempo, says] = ['play', 'tempo', 'says'].map((id) => document.getElementById(id));
+  const beats = document.querySelectorAll('#beats i');
+  const say = (text) => { says.textContent = text; };
+  let opened; // a promise of the engine, made at the first press
+  let playing = false;
+
+  async function open() {
+    const context = new AudioContext();
+    context.resume(); // still inside the press, which is when a phone allows it
+    const answer = await fetch(WASM);
+    if (!answer.ok) throw new Error('build the engine first, as examples/metronome/lib.rs says');
+    const engine = await openEngine(context, {
+      worklet: 'worklet.js',
+      wasm: await answer.arrayBuffer(),
+      first: [{ tempo: tempo.valueAsNumber }],
+      onmessage: ({ type }) => { if (type === 'refused') say('From 30 to 300 beats a minute.'); },
+      onerror: (error) => say(error.message),
+    });
+    engine.node.connect(context.destination);
+    const show = () => {
+      const heard = engine.heard();
+      if (heard) beats.forEach((light, beat) => light.classList.toggle('on', beat === heard.step));
+      requestAnimationFrame(show);
+    };
+    show();
+    return engine;
+  }
+
+  play.onclick = async () => {
+    playing = !playing;
+    play.textContent = playing ? 'Stop' : 'Start';
+    opened ??= open();
+    try {
+      (await opened).send({ play: playing });
+    } catch (error) {
+      say(error.message);
+    }
+  };
+  tempo.onchange = async () => {
+    say('');
+    (await opened)?.send({ tempo: tempo.valueAsNumber });
+  };
+</script>
+</html>

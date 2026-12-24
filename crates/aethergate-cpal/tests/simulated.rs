@@ -13,6 +13,9 @@ use aethergate::{
 use aethergate_cpal::{CLOSE_WAIT, CpalHost, STALLED_MS};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
+/// How far ahead of a call the simulated driver says its first frame is played.
+const AHEAD: Duration = Duration::from_millis(30);
+
 /// A device that calls every period, until a test makes it misbehave.
 #[derive(Clone)]
 struct Sim(Arc<State>);
@@ -142,7 +145,7 @@ impl DeviceTrait for Sim {
             let zero = cpal::StreamInstant::ZERO;
             let info = cpal::OutputCallbackInfo::new(cpal::OutputStreamTimestamp {
                 callback: zero,
-                playback: zero,
+                playback: zero + AHEAD,
             });
             while !ended.load(Ordering::Acquire) {
                 if !state.paused.load(Ordering::Acquire) && !state.dead.load(Ordering::Acquire) {
@@ -231,6 +234,38 @@ fn the_simulated_device_keeps_the_contract() {
             &Expect::new(DeviceChoice::Default, Direction::Output, 7, 64, 256),
         );
     }
+}
+
+/// The driver's word on when a call is heard reaches the process, on the host's clock, though the driver's own clock is
+/// another one. (`--cfg mutant_cpal_device_time_ignored` fails it.)
+#[test]
+fn a_call_carries_the_time_it_is_heard() {
+    struct Times(mpsc::Sender<(Option<u64>, u64)>);
+    impl Process for Times {
+        fn prepare(&mut self, _: &Granted) {}
+        fn process(&mut self, io: &mut Io<'_>) {
+            let now = runecraft_rt::clock::ticks_to_ns(runecraft_rt::clock::host_ticks());
+            let _ = self.0.send((io.time.device_ns, now));
+        }
+    }
+    let (host, _) = sim();
+    let mut r = OpenRequest::new(Direction::Output);
+    r.role = ThreadClass::Normal;
+    r.period_frames = Want::Require(256);
+    let (tx, times) = mpsc::channel();
+    let stream = host.open(&r, Box::new(Times(tx))).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    stream.close();
+    let mut early: Vec<i64> = times
+        .try_iter()
+        .map(|(heard, now)| heard.expect("the driver told it") as i64 - now as i64)
+        .collect();
+    assert!(early.len() > 3, "{early:?}");
+    let ahead = AHEAD.as_nanos() as i64;
+    assert!(early.iter().all(|e| *e <= ahead), "{early:?}");
+    early.sort_unstable();
+    let usual = early[early.len() / 2];
+    assert!(usual > ahead - 5_000_000, "{early:?}");
 }
 
 /// A sound server that dies says nothing: its device just stops calling. The stream is lost, the app is told once, and the
