@@ -332,12 +332,15 @@ fn inner_bit_exact() {
         .register_port("in", jack::AudioIn::default())
         .expect("a port");
     let kept = Arc::new(Mutex::new(Vec::<f32>::with_capacity(RATE as usize)));
-    let k = kept.clone();
+    // How much is there, for the wait below: a wait that took the lock would now and then make the callback miss a period.
+    let have = Arc::new(AtomicU64::new(0));
+    let (k, h) = (kept.clone(), have.clone());
     let handler = jack::contrib::ClosureProcessHandler::new(
         move |_: &jack::Client, ps: &jack::ProcessScope| {
             if let Ok(mut v) = k.try_lock() {
                 let room = v.capacity() - v.len();
                 v.extend(port.as_slice(ps).iter().take(room));
+                h.store(v.len() as u64, Ordering::Release);
             }
             jack::Control::Continue
         },
@@ -369,9 +372,7 @@ fn inner_bit_exact() {
         .connect_ports_by_name(&ours, "aethergate-capture:in")
         .expect("connected");
     wait_for("the capture", Duration::from_secs(10), || {
-        kept.lock()
-            .map(|v| v.len() == v.capacity())
-            .unwrap_or(false)
+        have.load(Ordering::Acquire) >= RATE as u64
     });
     s.close();
     let got = kept.lock().unwrap().clone();

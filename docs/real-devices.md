@@ -34,3 +34,18 @@ the right sound leaves the device. No run on a real device has measured that.
 
 On a Mac, run `cargo run -p aethergate-coreaudio --example silent_check`. It makes no sound and ends with `PASS`. Send the
 output with the Mac's model, the macOS version and the output device. A failed run is worth a row too.
+
+## Pull the headphones out
+
+No automated test can pull a plug. This takes two minutes, on any system, with headphones that are a device of their own:
+USB or Bluetooth ones, or a headphone socket that the sound settings list beside the speakers.
+
+1. Make the headphones the system's output and run `cargo run -p aethergate-cpal --example unplug`. A quiet tone plays in the
+   headphones, and the program prints `Playing on` with their name.
+2. Pull the headphones out, or switch them off. Nothing may come out of the speakers, not even a click. The program prints
+   `HELD on` with the speakers' name. `MOVED to` is a fault here: the loss was taken for a choice.
+3. Press Enter. The tone plays from the speakers. Connect the headphones and choose them in the sound settings: the tone goes
+   over to them within a second, and the program prints `MOVED to` with their name.
+
+If the program prints a line that begins with `Note:`, please send that too. Send what it printed, what you heard, the
+computer's model, the system's version and the headphones. Nobody has done this yet.

@@ -26,15 +26,22 @@
 //!   cpal stream is dropped (which returns after its call in flight), the device is looked up and negotiated again,
 //!   a new cpal stream is built, and the stream's runner, with the app's `Process`, moves to it. The callback's part
 //!   is to take the runner from a slot on its first call and give it back when its cpal stream is dropped; no later
-//!   call does anything new. A stream that follows the system default looks at it every 500 ms.
+//!   call does anything new. A stream that follows the system default looks at it every 500 ms
+//!   (every 0.1 s when it was opened by id), and one whose device went away waits up to a second for the system to name the next default.
 //! - **The system default is opened through cpal's default-device handle.** On Windows that keeps a default stream
 //!   playing through a change of its device's format, which ends a stream opened by id. There,
 //!   when the default moves, cpal ends a stream on the handle; a stream that follows the default is opened on the new
 //!   one (the move is its cause), and one that does not ends with [`aethergate::Event::ResetRequest`], its device still
 //!   being there.
-//! - **A limit on macOS:** the system itself moves an output on the default handle to the new default, so an
-//!   [`aethergate::OnChange::Stop`] stream plays on there with the old device in its grant, and one that is to be held
-//!   after a loss can be heard on the new device until the next 500 ms look; `aethergate-coreaudio` stays on its device.
+//! - **On macOS** the system itself moves an output on the default handle to the new default. An output that is to be held
+//!   after a loss ([`aethergate::AfterLoss::Hold`]) is therefore opened by its device's id and moved by its owner thread,
+//!   which looks every 0.1 s, so headphones that are pulled out do not start the speakers. A change of the device's rate
+//!   opens such a stream again. It writes the rate it prefers at most once in two seconds; if another app changes it again
+//!   in that time, it takes the device's rate. A device that keeps ending it gets it back on the handle. Both are told in
+//!   [`aethergate::Granted::fallback`]. Where a Mac's headphone jack and its speakers are one device, pulling the plug out
+//!   is no loss of a device, and the speakers play. Every other output on the default stays on the handle:
+//!   [`aethergate::AfterLoss::Continue`] moves without a gap, and an [`aethergate::OnChange::Stop`] stream plays on, on the
+//!   new device, with the old one in its grant.
 //! - **A stream** lives on its own owner thread (a cpal stream is not `Send` everywhere); closing it drops the cpal
 //!   stream there, which returns only after the callback in flight, so nothing is called after `close`.
 //! - **A device that dies without a word** (a sound server that was killed) stops calling. The owner thread notices
@@ -99,9 +106,21 @@ pub const CLOSE_WAIT: Duration = Duration::from_secs(2);
 /// How often the owner thread looks after its stream.
 const OWNER_STEP: Duration = Duration::from_millis(50);
 /// How long a device that is no longer the default is given to leave the list, before its stream is taken to have been
-/// moved and not to have lost it. A stream that is to be held after a loss is silent for this much longer when the
-/// default moves. The system promises no time, so this is a judgement.
+/// moved and not to have lost it. Where the move ended the cpal stream (Windows), a stream that is to be held after a loss
+/// is silent for this much longer. The system promises no time, so this is a judgement, as is the next.
 const LEAVES_WITHIN: Duration = Duration::from_millis(200);
+/// How long the system is given to name another default after the default device went away.
+const HANDS_ON_WITHIN: Duration = Duration::from_secs(1);
+/// How often a stream that was opened by id to follow the default looks at it: nothing else tells it of a move.
+const FOLLOW_INTERVAL: Duration = Duration::from_millis(100);
+/// After such a stream has written its device's rate again, it leaves the rate alone for this long.
+const WRITES_AGAIN: Duration = Duration::from_secs(2);
+/// A stream opened by id that starts this many times within [`SAME_WITHIN`] with the same grant goes back to the handle.
+const SAME_AT_MOST: usize = 3;
+const SAME_WITHIN: Duration = Duration::from_secs(2);
+/// What its new grant then says ([`Granted::fallback`]).
+const ON_HANDLE: &str = "the device kept ending the stream opened by its id, so the system moves the stream when the default changes, \
+     and after a loss it can be heard on the new device for a moment before it is held";
 
 /// The scratch holds this many periods, so a backend that delivers more than one period per call needs no split
 /// beyond the runner's.
@@ -125,6 +144,8 @@ pub struct CpalHost {
     name: String,
     events: Arc<Mutex<Option<EventSink>>>,
     remake: Remake,
+    /// [`CpalHost::default_moves_by_itself`].
+    moves_by_itself: bool,
 }
 
 /// How the backend's own threads (a watch, a stream's owner) get a cpal host of their own: a cpal host cannot be
@@ -165,13 +186,31 @@ impl CpalHost {
         CpalHost::with(make(), Arc::new(move || Some(make())))
     }
 
+    /// Says that this host's system moves an open output on the default-device handle to the new default by itself, without
+    /// ending the stream. The system's own CoreAudio host does that, and is known to; this is for a host made some other way
+    /// that does the same, such as a scripted one. An output that is to be held after its default device was lost
+    /// ([`AfterLoss::Hold`]) is then opened by its device's id and moved by its owner thread, or it would be heard on the
+    /// new device before anybody could look.
+    ///
+    /// Do not say it of a host whose handle stays on its device, or whose stream ends when the default moves, as WASAPI's
+    /// does: there the handle keeps a stream through changes that end one opened by id.
+    pub fn default_moves_by_itself(mut self) -> CpalHost {
+        self.moves_by_itself = true;
+        self
+    }
+
     fn with(host: cpal::Host, remake: Remake) -> CpalHost {
         let name = format!("cpal-{:?}", host.id()).to_lowercase();
+        #[cfg(target_os = "macos")]
+        let moves_by_itself = host.id() == cpal::HostId::CoreAudio;
+        #[cfg(not(target_os = "macos"))]
+        let moves_by_itself = false;
         CpalHost {
             host,
             name,
             events: Arc::new(Mutex::new(None)),
             remake,
+            moves_by_itself,
         }
     }
 }
@@ -184,10 +223,15 @@ impl CpalHost {
 /// moves; the stream's owner reads that end as the move, which a `Recreate` stream follows and which ends a `Stop`
 /// stream with `ResetRequest`. `--cfg mutant_cpal_default_by_id` opens the default through its id: the format-change
 /// test fails.
+///
+/// `follows_by_id`: an output that is to be held after a loss, on a system that moves the handle by itself. Through the
+/// handle, the speakers would play before anybody could look whether headphones were pulled out, so the device is opened
+/// by its id. A stream that is to play on after a loss (`AfterLoss::Continue`) keeps the handle, which moves without a gap. `--cfg mutant_cpal_follows_the_handle` opens the handle: the test of pulled-out headphones on such a system fails.
 fn find(
     host: &cpal::Host,
     choice: &DeviceChoice,
     direction: Direction,
+    follows_by_id: bool,
 ) -> Result<cpal::Device, OpenError> {
     #[cfg(all(target_os = "linux", feature = "jack"))]
     if let DeviceChoice::Id(id) = choice
@@ -212,7 +256,8 @@ fn find(
                 _ => host.default_input_device(),
             }
             .ok_or(OpenError::NoDevice)?;
-            if cfg!(mutant_cpal_default_by_id)
+            if (follows_by_id && !cfg!(mutant_cpal_follows_the_handle)
+                || cfg!(mutant_cpal_default_by_id))
                 && let Some(id) = id_of(&handle)
                 && let Ok(Some(listed)) = by_id(&id)
             {
@@ -295,6 +340,16 @@ struct Plan {
     period: u32,
     format: cpal::SampleFormat,
     fallback: Option<String>,
+}
+
+impl Plan {
+    /// Adds a reason to the grant's fallback.
+    fn also(&mut self, why: String) {
+        self.fallback = Some(match self.fallback.take() {
+            Some(before) => format!("{before}; {why}"),
+            None => why,
+        });
+    }
 }
 
 /// The device's facts an open is negotiated against (cpal's, reduced to what the rules read).
@@ -1111,9 +1166,53 @@ struct Device {
     parked: Option<Runner>,
     /// A new cpal stream was started: the owner's stall watch starts over.
     restarted: bool,
+    /// The stream follows the default and is opened by id ([`CpalHost::default_moves_by_itself`]).
+    by_id: bool,
+    /// When such a stream was started again with the grant it already had, the latest times.
+    same_again: Vec<Instant>,
+    /// It is opened on the default handle after all.
+    on_handle: bool,
+    /// When such a stream last wrote a device's rate again, and which device's.
+    wrote: Option<(DeviceId, Instant)>,
 }
 
 impl Device {
+    /// cpal paused a stream opened by id because it was told of a new rate, and the rate is the one the stream has: it is
+    /// started again as it is. cpal sets the device's format at every open, and if that made such a notice, opening
+    /// again would go on for ever. (`--cfg mutant_cpal_same_rate_reopened` opens again: the same-rate test fails.)
+    fn goes_on(&mut self) -> bool {
+        if !self.by_id || cfg!(mutant_cpal_same_rate_reopened) {
+            return false;
+        }
+        let (id, direction) = (DeviceChoice::Id(self.on.clone()), self.wiring.direction);
+        let same = self
+            .host()
+            .and_then(|h| find(h, &id, direction, false).ok())
+            .and_then(|d| Offer::of(&d, direction).ok())
+            .is_some_and(|o| o.current_rate == self.plan.rate);
+        if !same || (!self.paused && self.starts_too_often()) {
+            return false;
+        }
+        match &self.stream {
+            Some(stream) if !self.paused => stream.play().is_ok(),
+            stream => stream.is_some(),
+        }
+    }
+
+    /// A stream opened by id starts once more with the grant it has. True at the third time within [`SAME_WITHIN`]: this
+    /// device does not keep a stream opened by id, so from now on it is opened on the default handle, whatever the reason
+    /// is. (`--cfg mutant_cpal_same_grant_for_ever` never says so: the endless-start test fails.)
+    fn starts_too_often(&mut self) -> bool {
+        self.same_again.retain(|at| at.elapsed() < SAME_WITHIN);
+        self.same_again.push(Instant::now());
+        if self.same_again.len() < SAME_AT_MOST || cfg!(mutant_cpal_same_grant_for_ever) {
+            return false;
+        }
+        self.by_id = false;
+        self.on_handle = true;
+        true
+    }
+
     fn host(&mut self) -> Option<&cpal::Host> {
         if self.host.is_none() {
             self.host = (self.remake)();
@@ -1184,9 +1283,37 @@ impl Reopen for Device {
                 "this cpal host cannot be made again on the stream's thread (CpalHost::from_factory gives one that can)",
             ));
         };
-        let device = find(host, &req.device, direction)?;
+        let device = find(host, &req.device, direction, self.by_id)?;
         let id = id_of(&device).ok_or_else(|| backend("a device without an id"))?;
-        let plan = negotiate(req, &Offer::of(&device, direction)?)?;
+        let offer = Offer::of(&device, direction)?;
+        let mut plan = negotiate(req, &offer)?;
+        if self.by_id && plan.rate != offer.current_rate {
+            // Two apps that each want their own rate would change it back and forth for ever.
+            // (`--cfg mutant_cpal_rate_war` writes every time: the rate-war test fails.)
+            let again = self
+                .wrote
+                .as_ref()
+                .is_some_and(|(on, at)| *on == id && at.elapsed() < WRITES_AGAIN);
+            if again && !cfg!(mutant_cpal_rate_war) {
+                let mut takes = req.clone();
+                takes.configure = Configure::ReadOnly;
+                let wanted = plan.rate;
+                plan = negotiate(&takes, &offer)?;
+                let why = format!(
+                    "another app changed the device's rate again, so {} Hz is taken and not {wanted} Hz",
+                    plan.rate
+                );
+                plan.also(why);
+            } else {
+                self.wrote = Some((id.clone(), Instant::now()));
+            }
+        }
+        if self.by_id && id == self.on && plan == self.plan && self.starts_too_often() {
+            return self.open(req);
+        }
+        if self.on_handle {
+            plan.also(ON_HANDLE.into());
+        }
         self.build += 1;
         let stream = build_for(&device, &id, &plan, &self.wiring, self.build)?;
         let granted = grant_of(&id, direction, &plan);
@@ -1418,14 +1545,25 @@ impl Host for CpalHost {
             OpenError::Backend { code, text } => HostError::Backend { code, text },
             e => host_backend(e.to_string()),
         };
-        let device = find(&self.host, device, direction).map_err(host_error)?;
+        let device = find(&self.host, device, direction, false).map_err(host_error)?;
         let offer = Offer::of(&device, direction).map_err(host_error)?;
         let plan = negotiate(&OpenRequest::new(direction), &offer).map_err(host_error)?;
         Ok(DeviceSettings::new(plan.rate, plan.period, plan.channels))
     }
 
     fn open(&self, req: &OpenRequest, process: Box<dyn Process>) -> Result<Stream, OpenError> {
-        let device = find(&self.host, &req.device, req.direction)?;
+        // A stream that follows the system default looks at it itself, as often as a device watch does: cpal has no notice
+        // of a moved default that leaves the stream alone.
+        let follows = matches!(req.on_change, OnChange::Recreate { .. })
+            && req.device == DeviceChoice::Default;
+        let holds = matches!(
+            req.on_change,
+            OnChange::Recreate {
+                after_lost_default: AfterLoss::Hold
+            }
+        );
+        let by_id = follows && holds && self.moves_by_itself && req.direction == Direction::Output;
+        let device = find(&self.host, &req.device, req.direction, by_id)?;
         let id = id_of(&device).ok_or_else(|| backend("a device without an id"))?;
         let plan = negotiate(req, &Offer::of(&device, req.direction)?)?;
         let mut granted = grant_of(&id, req.direction, &plan);
@@ -1483,10 +1621,11 @@ impl Host for CpalHost {
                     wiring.was_paused.clone(),
                 );
                 let direction = wiring.direction;
-                // A stream that follows the system default looks at it itself, as often as a device watch does:
-                // cpal has no notice of a moved default that leaves the stream alone.
-                let follows = matches!(req.on_change, OnChange::Recreate { .. })
-                    && req.device == DeviceChoice::Default;
+                let look_every = if by_id {
+                    FOLLOW_INTERVAL
+                } else {
+                    WATCH_INTERVAL
+                };
                 let mut default_seen = Some(id.clone());
                 let mut looked = Instant::now();
                 let mut stall = Stall::new(plan.rate, plan.period);
@@ -1504,18 +1643,16 @@ impl Host for CpalHost {
                     paused: false,
                     parked: None,
                     restarted: false,
+                    by_id,
+                    same_again: Vec::new(),
+                    on_handle: false,
+                    wrote: None,
                 });
                 let dev = || device.lock().unwrap_or_else(PoisonError::into_inner);
                 // Whether the device, no longer the default, leaves the list within `LEAVES_WITHIN`. A device that is
                 // pulled out leaves the list and hands on the default in no fixed order, and a stream that is to be
                 // held after a loss must not play from the speakers because the default moved first. Only such a stream
                 // waits. (`--cfg mutant_cpal_moves_at_once` never waits: the late-unplug test fails.)
-                let holds = matches!(
-                    req.on_change,
-                    OnChange::Recreate {
-                        after_lost_default: AfterLoss::Hold
-                    }
-                );
                 let leaves_late = || {
                     let since = Instant::now();
                     loop {
@@ -1531,6 +1668,28 @@ impl Host for CpalHost {
                         {
                             return false;
                         }
+                        std::thread::sleep(OWNER_STEP);
+                    }
+                };
+                // A device that went away before the system named the next default: opening again now would find nothing and
+                // end the stream. (`--cfg mutant_cpal_default_not_awaited` does not wait: the late-default test fails.)
+                let awaits_default = |event: &Event| {
+                    let Event::Lost(old) = event else { return };
+                    let since = Instant::now();
+                    while follows
+                        && !cfg!(mutant_cpal_default_not_awaited)
+                        && since.elapsed() < HANDS_ON_WITHIN
+                        && !closing2.load(Ordering::Acquire)
+                    {
+                        let mut d = dev();
+                        let named = d.default_now().flatten();
+                        // Lost and still there: a device that stopped calling. It can be opened again at once.
+                        if named.as_ref().is_some_and(|n| n != old)
+                            || d.standing() != Standing::Gone
+                        {
+                            return;
+                        }
+                        drop(d);
                         std::thread::sleep(OWNER_STEP);
                     }
                 };
@@ -1589,10 +1748,13 @@ impl Host for CpalHost {
                                     // that is still there: the move, which a following stream follows.
                                     // (`--cfg mutant_cpal_moved_default_is_reset`: the default-move test fails.)
                                     Event::DefaultChanged { direction }
+                                } else if d.goes_on() {
+                                    continue;
                                 } else {
                                     Event::ResetRequest(id)
                                 }
                             };
+                            awaits_default(&event);
                             recreate_or_break(&control, &device, &req, event);
                         }
                         Ok(Ask::Close) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1602,18 +1764,21 @@ impl Host for CpalHost {
                         break;
                     }
                     if follows
-                        && looked.elapsed() >= WATCH_INTERVAL
+                        && looked.elapsed() >= look_every
                         && !ended_flag.load(Ordering::Acquire)
                     {
                         looked = Instant::now();
                         let now = dev().default_now();
                         if let Some(now) = now {
-                            if now != default_seen {
+                            // While the system names no default, a device that is still there plays on.
+                            let nowhere = now.is_none() && dev().standing() != Standing::Gone;
+                            if now != default_seen && !nowhere {
                                 let old = dev().on.clone();
                                 let event = match leaves_late() {
                                     true => Event::Lost(old),
                                     false => Event::DefaultChanged { direction },
                                 };
+                                awaits_default(&event);
                                 recreate_or_break(&control, &device, &req, event);
                             }
                             default_seen = now;
@@ -1632,7 +1797,9 @@ impl Host for CpalHost {
                     };
                     let now = calls.read();
                     if stall.step(Instant::now(), now.callbacks + now.primes, paused) {
-                        recreate_or_break(&control, &device, &req, Event::Lost(id.clone()));
+                        let lost = Event::Lost(id.clone());
+                        awaits_default(&lost);
+                        recreate_or_break(&control, &device, &req, lost);
                     }
                     if clockless.swap(false, Ordering::AcqRel)
                         && let Some(sink) = &notice_sink

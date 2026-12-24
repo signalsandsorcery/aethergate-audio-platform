@@ -19,6 +19,13 @@
   with `AfterLoss::Hold` plays on where it is for 0.2 s, to see whether its device goes away. A preferred rate that another
   app keeps changing is written again at most once in two seconds. An input that was paused has thirty seconds for its first
   call after the pause, as after an open; it had one. New in its `simulator`: `SimDevice::stop_takes`.
+- Fixed in `aethergate-cpal` on macOS: headphones that are pulled out could be heard on the speakers for up to half a second,
+  because the system moves cpal's default handle by itself. An output with `AfterLoss::Hold` is now opened by its device's
+  id, so a change of that device's rate opens it again (`Event::Regranted`), where macOS converted the rate unseen before.
+  Every other output keeps the handle. `CpalHost::default_moves_by_itself` says the same of a host made some other way.
+- `aethergate-cpal`: a stream whose default device went away waits up to a second for the system to name the next default. It
+  ended before if it looked too early.
+- `aethergate-cpal`: example `unplug`, for a test by hand that no automated one can make (`docs/real-devices.md`).
 - `Granted::device_time`: whether a backend's calls carry `IoTime::device_ns` (`aethergate-cpal`, `aethergate-coreaudio` and
   `aethergate-wasapi`), and `contract::device_times_are_on_the_hosts_clock`, which a backend's tests call with the host's
   clock. `RateMeter` and `drift_ppm` measure from those times how far two devices drift apart, such as a microphone and a
