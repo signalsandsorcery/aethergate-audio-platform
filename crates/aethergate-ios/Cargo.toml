@@ -9,7 +9,8 @@ homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 publish.workspace = true
-description = "iOS RemoteIO AudioUnit + AVAudioSession backend for aethergate, supporting background screen-off playback."
+description = "Audio output on iOS (RemoteIO) for aethergate, also with the screen locked if the app declares background audio; run in the simulator only so far"
+readme = "../../README.md"
 
 [features]
 # A test observer inside the render callback that captures and then silences what a device would receive. Never in a
