@@ -29,6 +29,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use aethergate::Direction;
+use runecraft_rt::clock;
 
 use crate::hal::{
     self, Cycle, Hal, HalError, Handler, Input, IoProcId, Latency, ListenerId, MicrophoneAccess,
@@ -98,6 +99,9 @@ pub struct SimDevice {
     pub input_silent: bool,
     /// It stops calling its streams, and says nothing.
     pub stalled: bool,
+    /// Its calls carry times on this computer's clock: a block is played one block after its call, and was recorded one
+    /// block before it. Otherwise the clock is the count of frames, so that a test knows every time beforehand.
+    pub on_host_clock: bool,
 }
 
 impl SimDevice {
@@ -129,6 +133,7 @@ impl SimDevice {
             clock_domain: 0,
             input_silent: false,
             stalled: false,
+            on_host_clock: false,
         }
     }
 
@@ -520,7 +525,7 @@ impl CoreAudioHost {
 /// One call of a running callback: the device's buffers filled as the device would, the callback run, the output
 /// kept. False when the callback is gone or not running.
 fn call(inner: &Arc<Inner>, proc: u64) -> bool {
-    let (handler, inputs, outputs, frames, silent, off, at) = {
+    let (handler, inputs, outputs, frames, silent, off, at, host_clock) = {
         let mut w = inner.world();
         let Some(p) = w.procs.iter().find(|p| p.id == proc && p.running) else {
             return false;
@@ -539,6 +544,7 @@ fn call(inner: &Arc<Inner>, proc: u64) -> bool {
             d.outputs.clone(),
             d.frames_per_call.unwrap_or(d.block as usize),
             d.input_silent,
+            d.on_host_clock.then_some(d.rate),
         );
         let p = w
             .procs
@@ -546,7 +552,7 @@ fn call(inner: &Arc<Inner>, proc: u64) -> bool {
             .find(|p| p.id == proc)
             .expect("found above");
         p.at += skip;
-        (handler, got.0, got.1, got.2, got.3, off, p.at)
+        (handler, got.0, got.1, got.2, got.3, off, p.at, got.4)
     };
     let mut first = 0;
     let mut recorded: Vec<Vec<f32>> = Vec::new();
@@ -574,18 +580,26 @@ fn call(inner: &Arc<Inner>, proc: u64) -> bool {
             b.data = std::ptr::null_mut();
         }
     }
-    let time = Stamp {
+    let (recorded_at, played_at) = match host_clock {
+        None => (1_000 + at, 1_000 + at),
+        Some(rate) => {
+            let now = clock::host_ticks();
+            let block = clock::ns_to_ticks(frames as u64 * 1_000_000_000 / u64::from(rate.max(1)));
+            (now.saturating_sub(block), now + block)
+        }
+    };
+    let stamp = |host_ticks: u64| Stamp {
         sample_time: Some(at as f64),
-        host_ticks: Some(1_000 + at),
+        host_ticks: Some(host_ticks),
     };
     // SAFETY: the buffers point into `recorded` and `played`, which nothing else uses during the call, and a null one
     // has no data to read.
     let mut cycle = unsafe {
         Cycle {
             input: Input::new(&given),
-            input_time: time,
+            input_time: stamp(recorded_at),
             output: Output::new(&wanted),
-            output_time: time,
+            output_time: stamp(played_at),
         }
     };
     handler.io(&mut cycle);

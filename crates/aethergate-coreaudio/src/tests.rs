@@ -498,6 +498,19 @@ fn an_input_keeps_the_hosts_contract() {
 }
 
 #[test]
+fn device_times_are_on_the_hosts_clock() {
+    for (direction, channels) in [(Direction::Output, 3), (Direction::Input, 2)] {
+        let fake = Fake::new();
+        fake.speakers(|d| d.on_host_clock = true);
+        fake.mic(|d| d.on_host_clock = true);
+        let expect = Expect::new(DeviceChoice::Default, direction, 12_345, channels, 128);
+        contract::device_times_are_on_the_hosts_clock(&fake.host(), &expect, || {
+            runecraft_rt::clock::ticks_to_ns(runecraft_rt::clock::host_ticks())
+        });
+    }
+}
+
+#[test]
 fn an_input_opens_only_when_the_microphone_is_allowed() {
     for (access, error) in [
         (MicrophoneAccess::NotAsked, OpenError::PermissionNeeded),

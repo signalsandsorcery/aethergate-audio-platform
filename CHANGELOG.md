@@ -14,6 +14,8 @@
   `aethergate-wasapi`), and `contract::device_times_are_on_the_hosts_clock`, which a backend's tests call with the host's
   clock. `RateMeter` and `drift_ppm` measure from those times how far two devices drift apart, such as a microphone and a
   loudspeaker. Nothing is resampled.
+- `aethergate-coreaudio`'s `simulator`: `SimDevice::on_host_clock` gives a scripted device's calls times on the computer's own
+  clock, so the device-time check runs on it too.
 - `Runner::set_late_period`: the period that `Counters::late` goes by, for a host that learns it after the open.
 - `aethergate-web`: a ready AudioWorklet for an engine compiled to WebAssembly (`js/engine-worklet.js`), and the page's side
   of it (`js/engine.js`): `openEngine`, and `heard()` for the step that is at the loudspeaker now. `StepAnnouncer` finds the
