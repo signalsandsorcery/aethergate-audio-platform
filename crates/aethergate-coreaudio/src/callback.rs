@@ -1,6 +1,7 @@
 //! The IO callback's body: the stream's runner, between the device's buffers and the app's interleaved ones.
 
 use std::cell::UnsafeCell;
+use std::sync::PoisonError;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use aethergate::runner::Runner;
@@ -11,12 +12,19 @@ use crate::hal::{Cycle, Handler, Input, Output, Stamp};
 
 struct State {
     runner: Runner,
+    /// Frames a second.
+    rate: u32,
     direction: Direction,
     /// Interleaved, whole frames.
     scratch: Box<[f32]>,
     channels: usize,
     /// The device frame the next call should start at.
     next: Option<u64>,
+}
+
+/// The time `frames` after `ns`.
+fn later(ns: Option<u64>, frames: usize, rate: u32) -> Option<u64> {
+    ns.map(|ns| ns + frames as u64 * 1_000_000_000 / u64::from(rate.max(1)))
 }
 
 pub(crate) struct Callback {
@@ -36,11 +44,17 @@ impl Callback {
         channels: usize,
         max_frames: usize,
     ) -> Callback {
+        let rate = runner
+            .current()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .rate;
         Callback {
             busy: AtomicBool::new(false),
             restarted: AtomicBool::new(false),
             state: UnsafeCell::new(State {
                 runner,
+                rate,
                 direction,
                 scratch: vec![0.0; channels * max_frames].into_boxed_slice(),
                 channels,
@@ -104,12 +118,14 @@ impl State {
         let frames = out.frames();
         let (start, _, mut flags) = self.place(stamp, frames);
         let host_ns = clock::ticks_to_ns(clock::host_ticks());
+        let device_ns = stamp.host_ticks.map(clock::ticks_to_ns);
         let room = self.scratch.len() / self.channels;
         let mut done = 0;
         while done < frames {
             let n = (frames - done).min(room);
             let block = &mut self.scratch[..n * self.channels];
-            let time = IoTime::new(start + done as u64, host_ns, flags);
+            let time = IoTime::new(start + done as u64, host_ns, flags)
+                .at_device(later(device_ns, done, self.rate));
             self.runner.run(n, block, &[], time);
             deliver(out, block, self.channels, done);
             done += n;
@@ -124,13 +140,16 @@ impl State {
             Counters::bump(&self.runner.counters().input_discontinuities);
         }
         let host_ns = clock::ticks_to_ns(stamp.host_ticks.unwrap_or_else(clock::host_ticks));
+        let device_ns = stamp.host_ticks.map(clock::ticks_to_ns);
         let room = self.scratch.len() / self.channels;
         let mut done = 0;
         while done < frames {
             let n = (frames - done).min(room);
             let block = &mut self.scratch[..n * self.channels];
             collect(input, block, self.channels, done);
-            let time = IoTime::new(start + done as u64, host_ns, flags).after_losing(lost);
+            let time = IoTime::new(start + done as u64, host_ns, flags)
+                .at_device(later(device_ns, done, self.rate))
+                .after_losing(lost);
             self.runner.run(n, &mut [], block, time);
             done += n;
             (lost, flags) = (0, 0);

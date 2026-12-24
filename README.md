@@ -2,14 +2,14 @@
 
 # Aethergate
 
-**The audio device layer, plus meters other processes can read.**
+**The audio device layer.**
 
 Aethergate is the component that connects an engine to real audio hardware (and to a fake device for tests). It is part of
 [Signals & Sorcery](https://signalsandsorcery.com/), a platform for creating and playing interactive music, and one of the open-source audio
 components its apps are built from. It works on its own in your application.
 
 **Status: early code.** The portable device interface, the simulated devices, output on macOS, Linux and Windows, and input on
-macOS and Windows are here. The meters are not yet. Version 0.1.0 of the crates is on crates.io, and names may still change.
+macOS, Windows and Linux are here; input on Linux has not been tried on a real microphone. Version 0.1.0 of the crates is on crates.io, and names may still change.
 
 **Documentation:** [signalsandsorcery.com/components/aethergate-audio-platform](https://signalsandsorcery.com/components/aethergate-audio-platform/) · [all components](https://signalsandsorcery.com/components/) · [for agents](https://signalsandsorcery.com/#for-agents) · [llms.txt](https://signalsandsorcery.com/llms.txt)
 
@@ -23,15 +23,20 @@ ecosystem. [Studio](https://github.com/signalsandsorcery/studio) is the desktop 
 | [`aethergate`](crates/aethergate) | The interface: devices, opening a stream, the audio callback, counters and events. Two ways to run with no hardware: `FakeHost`, a simulated device, and `Offline`, as fast as the computer allows. No unsafe code |
 | [`aethergate-coreaudio`](crates/aethergate-coreaudio) | Output and input on macOS, on the device's own audio thread: channel names, latency, overload counts, lost devices. Shared access, at the device's own buffer size. An input opens only when the user has already allowed the microphone, and while a device plays, its inputs are switched off. Its `simulator` feature (tests only) puts the same code over scripted devices, for an app's own tests |
 | [`aethergate-wasapi`](crates/aethergate-wasapi) | Input on Windows (WASAPI, shared, event-driven), on the stream's own thread: lost frames from the device's own position, an endpoint that disappears or stops delivering. An input opens only when Windows' privacy settings let this app use the microphone; reading them asks the user nothing |
-| [`aethergate-cpal`](crates/aethergate-cpal) | Output on Linux (ALSA, and PulseAudio or PipeWire through it; JACK with the `jack` feature) and Windows (WASAPI, shared), over [cpal](https://github.com/RustAudio/cpal). It notices a sound server that dies, and never hangs on close |
+| [`aethergate-cpal`](crates/aethergate-cpal) | Output and input on Linux (ALSA, and PulseAudio or PipeWire through it; JACK with the `jack` feature) and Windows (WASAPI, shared), over [cpal](https://github.com/RustAudio/cpal). It notices a sound server that dies, and never hangs on close |
+| [`aethergate-ios`](crates/aethergate-ios) | Output on iOS through RemoteIO. It has run in the simulator only |
+| [`aethergate-android`](crates/aethergate-android) | Output on Android through AAudio, with the `native-aaudio` feature. It has run in the emulator only |
+| [`aethergate-web`](crates/aethergate-web) | Drives a `Process` from a browser AudioWorklet |
 
 A panic in your callback silences that stream and is counted; it does not take the app down, in a build that unwinds on panic.
 A device that disappears, or that another app changes, stops the stream and posts an event.
 
 **Tested:** every backend runs the same contract checks. CoreAudio, cpal and WASAPI run them against a simulated device. On Linux, cpal also
 runs them against a real JACK server, and it was tried against a real PulseAudio that was killed, stopped and frozen. Calls to the
-real CoreAudio and WASAPI are not covered by automated tests. **Playback has not been tried on a real Mac or Windows device
-yet, and recording not on any real device.** On Linux and Windows, playing never opens an input. The portable crate also builds for the web, Android and iOS.
+real CoreAudio and WASAPI are not covered by automated tests. **Tried by hand on real output devices in December 2026: macOS (a
+Mac mini's built-in speakers) and Windows (a Realtek output, WASAPI shared mode), where streams opened, called back on time, paused
+and resumed, and Linux (an onboard Realtek output over ALSA), with silence only. Recording was tried on a real microphone on Windows only. No test has measured the sound against a reference.**
+[What has run on a real device](docs/real-devices.md) lists every run. On Linux and Windows, playing never opens an input. The portable crate also builds for the web, Android and iOS.
 
 ## Start
 
@@ -43,6 +48,9 @@ build-essential pkg-config libasound2-dev` on Ubuntu). Each example below is a w
 ```sh
 cargo add aethergate --git https://github.com/signalsandsorcery/aethergate-audio-platform
 ```
+
+Releases are on [crates.io](https://crates.io/crates/aethergate): `cargo add aethergate`. This page describes the main branch, which can be ahead of the
+published version.
 
 ```rust
 use aethergate::{Granted, Io, Offline, Process};
@@ -183,10 +191,12 @@ it; it opens the microphone, so Windows shows its indicator.
 
 ## What is planned
 
-- **Input** on Linux: `aethergate-cpal` can already open an input, but it does not count lost frames yet.
-- **Web.** [WebRunner](crates/aethergate-web) supplies callback transport primitives.
-- **Android and iOS.** The host interfaces are present. Native device open still returns `Unsupported`.
-- **Shared-memory meters:** levels another process can read at display rate, with no round trip per frame.
+- **Web.** [WebRunner](crates/aethergate-web) supplies callback transport primitives. [Render rings](crates/aethergate-web/README.md) render on a Worker and crossfade sources in the
+  AudioWorklet, so slow work (a preset load) never runs on the audio thread.
+- **iOS.** Output plays through RemoteIO. It has run in the iOS simulator only (iPhone 16, iOS 18.2, 2026-12-22), never on a
+  phone or tablet. There is no input.
+- **Android.** With the `native-aaudio` feature, output plays through AAudio. It has run in the emulator only, never on a
+  phone or tablet. Without the feature, opening a device returns `Unsupported`. There is no input.
 
 ## Design principles
 
@@ -204,12 +214,13 @@ it; it opens the microphone, so Windows shows its indicator.
 Aethergate is in the "sound and devices" row of Signals & Sorcery. It depends on
 [Runecraft](https://github.com/signalsandsorcery/runecraft-audio-core) for the realtime floor.
 Above it, [Leyline](https://github.com/signalsandsorcery/leyline-audio-graph) will run its graph inside Aethergate's callback, and
-[Grimoire](https://github.com/signalsandsorcery/grimoire-daw-engine) will choose and configure the device. User interfaces, including
-[Glyphwork](https://github.com/signalsandsorcery/glyphwork-audio-ui)'s meter widgets, will read the shared-memory meters.
+[Grimoire](https://github.com/signalsandsorcery/grimoire-daw-engine) will choose and configure the device.
 
 What Aethergate deliberately doesn't do:
 
 - **No processing.** It moves buffers; the graph fills them.
+- **No meters.** [Cantrips](https://github.com/signalsandsorcery/cantrips-audio-dsp) measures levels, and your application sends them to its
+  display.
 - **No replacing cpal.** cpal stays the portable backend. Aethergate is a thin, testable layer around it with one
   optional native backend.
 - **No MIDI hardware.** That is a job for crates such as midir.
@@ -233,15 +244,15 @@ replaced by another crate or by your own code.
 | [Runecraft](https://signalsandsorcery.com/components/runecraft-audio-core/) | [runecraft-audio-core](https://github.com/signalsandsorcery/runecraft-audio-core) | Shared contracts, realtime safety, process isolation and realtime-safe logging: the floor every other component stands on |
 | [Orrery](https://signalsandsorcery.com/components/orrery-musical-time/) | [orrery-musical-time](https://github.com/signalsandsorcery/orrery-musical-time) | Tempo and meter, transports, bar, beat and sample maths, timed MIDI |
 | [Summoner](https://signalsandsorcery.com/components/summoner-plugin-host/) | [summoner-plugin-host](https://github.com/signalsandsorcery/summoner-plugin-host) | Out-of-process VST3 and Audio Unit plugin hosting with crash isolation |
-| [Aethergate](https://signalsandsorcery.com/components/aethergate-audio-platform/) | [aethergate-audio-platform](https://github.com/signalsandsorcery/aethergate-audio-platform) | Audio devices (CoreAudio, cpal and simulated devices today) and shared-memory meters (planned) |
-| [Leyline](https://signalsandsorcery.com/components/leyline-audio-graph/) | [leyline-audio-graph](https://github.com/signalsandsorcery/leyline-audio-graph) | A realtime audio graph with delay compensation, and a compiler from an edit model to a graph |
-| [Cantrips](https://signalsandsorcery.com/components/cantrips-audio-dsp/) | [cantrips-audio-dsp](https://github.com/signalsandsorcery/cantrips-audio-dsp) | Built-in mixer DSP: sampler, fader, pan, meters, compressor |
+| [Aethergate](https://signalsandsorcery.com/components/aethergate-audio-platform/) | [aethergate-audio-platform](https://github.com/signalsandsorcery/aethergate-audio-platform) | Audio devices: CoreAudio, cpal, WASAPI and simulated devices |
+| [Leyline](https://signalsandsorcery.com/components/leyline-audio-graph/) | [leyline-audio-graph](https://github.com/signalsandsorcery/leyline-audio-graph) | A realtime audio graph with delay compensation and frame-timed events |
+| [Cantrips](https://signalsandsorcery.com/components/cantrips-audio-dsp/) | [cantrips-audio-dsp](https://github.com/signalsandsorcery/cantrips-audio-dsp) | Mixer DSP: sampler, gain, pan, meters, compressor, limiter |
 | [Scriptorium](https://signalsandsorcery.com/components/scriptorium-audio-media/) | [scriptorium-audio-media](https://github.com/signalsandsorcery/scriptorium-audio-media) | Decode and encode, a sample store, streaming voices, crash-safe recording |
-| [Tapestry](https://signalsandsorcery.com/components/tapestry-session-model/) | [tapestry-session-model](https://github.com/signalsandsorcery/tapestry-session-model) | Tracks, clips, lanes and scenes; edits with undo; a crash-safe project store |
+| [Tapestry](https://signalsandsorcery.com/components/tapestry-session-model/) | [tapestry-session-model](https://github.com/signalsandsorcery/tapestry-session-model) | A crash-safe project store (tracks, clips, scenes and undo planned) |
 | [Procession](https://signalsandsorcery.com/components/procession-timeline-engine/) | [procession-timeline-engine](https://github.com/signalsandsorcery/procession-timeline-engine) | What plays in each block: regions, notes, automation, launches |
 | [Grimoire](https://signalsandsorcery.com/components/grimoire-daw-engine/) | [grimoire-daw-engine](https://github.com/signalsandsorcery/grimoire-daw-engine) | The assembled engine and its headless JSON-RPC protocol |
-| [Familiar](https://signalsandsorcery.com/components/familiar-plugin-sdk/) | [familiar-plugin-sdk](https://github.com/signalsandsorcery/familiar-plugin-sdk) | An SDK for plugins and panels that extend a Signals & Sorcery engine |
-| [Glyphwork](https://signalsandsorcery.com/components/glyphwork-audio-ui/) | [glyphwork-audio-ui](https://github.com/signalsandsorcery/glyphwork-audio-ui) | Audio UI widgets: meters, knobs, faders, waveforms |
+| [Familiar](https://signalsandsorcery.com/components/familiar-plugin-sdk/) | [familiar-plugin-sdk](https://github.com/signalsandsorcery/familiar-plugin-sdk) | Early extension SDK: a processor ABI and panel permission checks (panel API planned) |
+| [Glyphwork](https://signalsandsorcery.com/components/glyphwork-audio-ui/) | [glyphwork-audio-ui](https://github.com/signalsandsorcery/glyphwork-audio-ui) | Audio UI helpers in TypeScript (widgets planned) |
 
 The interactive side has its own repositories.
 [Wayfinder](https://github.com/signalsandsorcery/wayfinder-interactive-music) chooses and times the change from one
