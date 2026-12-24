@@ -3,6 +3,41 @@
 Browser audio for [Aethergate](../../README.md): an AudioWorklet callback adapter (`src/`), and JavaScript for
 the audio thread (`js/`). No bundler is needed.
 
+## `js/engine-worklet.js` and `js/engine.js`: an engine in the worklet, and what is heard
+
+For an engine that renders in time inside the worklet. You write the engine and one function that gives it the page's
+messages; this is the rest:
+
+| Piece | Side | What it does |
+|---|---|---|
+| `EngineProcessor` | worklet | Runs a WebAssembly engine, whatever the browser's quantum and also after its memory has grown. Posts one message for each step, not for each block. |
+| `StepAnnouncer` (Rust) | engine | Finds the frame each step begins on, a little ahead of the audio. A step is whatever the page follows: a beat, a note. After a change it announces again what may be wrong. |
+| `openEngine` | page | Loads the worklet and hands it the engine and its first messages. An offline rendering waits until the engine is there; without that, its first blocks can be silent. |
+| `Engine.heard()` | page | The step at the loudspeaker now. |
+| `HeardClock` | page | The frame at the loudspeaker now. A context renders ahead of it, by up to a third of a second with some wireless headphones. |
+
+```js
+// worklet.js
+import { EngineProcessor } from './engine-worklet.js';
+registerProcessor('engine', class extends EngineProcessor {
+  take(engine, { tempo }) { return engine.tempo(tempo); }
+});
+
+// the page, inside a press: browsers want a person to start sound
+const context = new AudioContext();
+const engine = await openEngine(context, { worklet: 'worklet.js', wasm, first: [{ tempo: 120 }] });
+engine.node.connect(context.destination);
+```
+
+- **Example.** [`examples/metronome`](examples/metronome): the engine, its worklet and its page. The top of `lib.rs` says how
+  to build and open it. `js/engine-worklet.js` lists the functions an engine exports.
+- **No special headers.** It needs neither a `SharedArrayBuffer` nor a cross-origin isolated page, only `https` or
+  `localhost`.
+- **One file.** `ENGINE_WORKLET_JS` and `ENGINE_JS` are the two files as text, for a build that writes a page as one file.
+- **Tested.** `cargo test -p aethergate-web --test worklet_allocations` plays a minute of the example under an allocator
+  that counts: 0. `node --test crates/aethergate-web/js/engine.test.mjs` tests the scripts with stand-ins for the browser.
+  The example has been checked in Chrome 159 and WebKit 26, not on a phone and not in Firefox.
+
 ## `js/render-ring.js`: render on a Worker, play in the worklet
 
 Some work takes much longer than a 128-frame quantum (2.67 ms at 48 kHz). Examples are loading an instrument
