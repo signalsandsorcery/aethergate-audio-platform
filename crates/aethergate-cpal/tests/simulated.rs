@@ -259,13 +259,14 @@ fn a_call_carries_the_time_it_is_heard() {
     r.period_frames = Want::Require(256);
     let (tx, times) = mpsc::channel();
     let stream = host.open(&r, Box::new(Times(tx))).unwrap();
-    std::thread::sleep(Duration::from_millis(100));
+    // As many calls as it takes, however long: a busy computer makes few of them in a tenth of a second.
+    let mut early: Vec<i64> =
+        std::iter::from_fn(|| times.recv_timeout(Duration::from_secs(10)).ok())
+            .take(15)
+            .map(|(heard, now)| heard.expect("the driver told it") as i64 - now as i64)
+            .collect();
     stream.close();
-    let mut early: Vec<i64> = times
-        .try_iter()
-        .map(|(heard, now)| heard.expect("the driver told it") as i64 - now as i64)
-        .collect();
-    assert!(early.len() > 3, "{early:?}");
+    assert_eq!(early.len(), 15, "{early:?}");
     let ahead = AHEAD.as_nanos() as i64;
     assert!(early.iter().all(|e| *e <= ahead), "{early:?}");
     early.sort_unstable();
