@@ -2,14 +2,14 @@
 
 # Aethergate
 
-**The audio device layer. Meters other processes can read are planned.**
+**The audio device layer.**
 
 Aethergate is the component that connects an engine to real audio hardware (and to a fake device for tests). It is part of
 [Signals & Sorcery](https://signalsandsorcery.com/), a platform for creating and playing interactive music, and one of the open-source audio
 components its apps are built from. It works on its own in your application.
 
 **Status: early code.** The portable device interface, the simulated devices, output on macOS, Linux and Windows, and input on
-macOS, Windows and Linux are here; input on Linux has not been tried on a real microphone. The meters are not yet. Version 0.1.0 of the crates is on crates.io, and names may still change.
+macOS, Windows and Linux are here; input on Linux has not been tried on a real microphone. Version 0.1.0 of the crates is on crates.io, and names may still change.
 
 **Documentation:** [signalsandsorcery.com/components/aethergate-audio-platform](https://signalsandsorcery.com/components/aethergate-audio-platform/) · [all components](https://signalsandsorcery.com/components/) · [for agents](https://signalsandsorcery.com/#for-agents) · [llms.txt](https://signalsandsorcery.com/llms.txt)
 
@@ -197,7 +197,6 @@ it; it opens the microphone, so Windows shows its indicator.
   phone or tablet. There is no input.
 - **Android.** With the `native-aaudio` feature, output plays through AAudio. It has run in the emulator only, never on a
   phone or tablet. Without the feature, opening a device returns `Unsupported`. There is no input.
-- **Shared-memory meters:** levels another process can read at display rate, with no round trip per frame.
 
 ## Design principles
 
@@ -215,12 +214,13 @@ it; it opens the microphone, so Windows shows its indicator.
 Aethergate is in the "sound and devices" row of Signals & Sorcery. It depends on
 [Runecraft](https://github.com/signalsandsorcery/runecraft-audio-core) for the realtime floor.
 Above it, [Leyline](https://github.com/signalsandsorcery/leyline-audio-graph) will run its graph inside Aethergate's callback, and
-[Grimoire](https://github.com/signalsandsorcery/grimoire-daw-engine) will choose and configure the device. User interfaces, including
-[Glyphwork](https://github.com/signalsandsorcery/glyphwork-audio-ui)'s meter widgets, will read the shared-memory meters.
+[Grimoire](https://github.com/signalsandsorcery/grimoire-daw-engine) will choose and configure the device.
 
 What Aethergate deliberately doesn't do:
 
 - **No processing.** It moves buffers; the graph fills them.
+- **No meters.** [Cantrips](https://github.com/signalsandsorcery/cantrips-audio-dsp) measures levels, and your application sends them to its
+  display.
 - **No replacing cpal.** cpal stays the portable backend. Aethergate is a thin, testable layer around it with one
   optional native backend.
 - **No MIDI hardware.** That is a job for crates such as midir.
@@ -244,7 +244,7 @@ replaced by another crate or by your own code.
 | [Runecraft](https://signalsandsorcery.com/components/runecraft-audio-core/) | [runecraft-audio-core](https://github.com/signalsandsorcery/runecraft-audio-core) | Shared contracts, realtime safety, process isolation and realtime-safe logging: the floor every other component stands on |
 | [Orrery](https://signalsandsorcery.com/components/orrery-musical-time/) | [orrery-musical-time](https://github.com/signalsandsorcery/orrery-musical-time) | Tempo and meter, transports, bar, beat and sample maths, timed MIDI |
 | [Summoner](https://signalsandsorcery.com/components/summoner-plugin-host/) | [summoner-plugin-host](https://github.com/signalsandsorcery/summoner-plugin-host) | Out-of-process VST3 and Audio Unit plugin hosting with crash isolation |
-| [Aethergate](https://signalsandsorcery.com/components/aethergate-audio-platform/) | [aethergate-audio-platform](https://github.com/signalsandsorcery/aethergate-audio-platform) | Audio devices (CoreAudio, cpal and simulated devices today) and shared-memory meters (planned) |
+| [Aethergate](https://signalsandsorcery.com/components/aethergate-audio-platform/) | [aethergate-audio-platform](https://github.com/signalsandsorcery/aethergate-audio-platform) | Audio devices: CoreAudio, cpal, WASAPI and simulated devices |
 | [Leyline](https://signalsandsorcery.com/components/leyline-audio-graph/) | [leyline-audio-graph](https://github.com/signalsandsorcery/leyline-audio-graph) | A realtime audio graph with delay compensation and frame-timed events |
 | [Cantrips](https://signalsandsorcery.com/components/cantrips-audio-dsp/) | [cantrips-audio-dsp](https://github.com/signalsandsorcery/cantrips-audio-dsp) | Mixer DSP: sampler, gain, pan, meters, compressor, limiter |
 | [Scriptorium](https://signalsandsorcery.com/components/scriptorium-audio-media/) | [scriptorium-audio-media](https://github.com/signalsandsorcery/scriptorium-audio-media) | Decode and encode, a sample store, streaming voices, crash-safe recording |
