@@ -1,6 +1,7 @@
 [package]
 name = "aethergate"
-description = "The audio device layer's portable surface: the Host / Process / Stream traits, their types, counters and typed errors, the callback runner every backend shares, a scripted fake device and an offline renderer; no OS code, no unsafe code"
+description = "Audio input and output for Rust programs behind one interface, with a simulated device and an offline renderer for tests; a backend crate for each system does the playing"
+readme = "../../README.md"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

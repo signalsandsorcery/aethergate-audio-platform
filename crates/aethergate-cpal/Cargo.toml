@@ -1,6 +1,7 @@
 [package]
 name = "aethergate-cpal"
-description = "The default audio device backend over cpal (ALSA on Linux, WASAPI on Windows; CoreAudio opt-in): an aethergate Host, with the realtime grant from runecraft-rt"
+description = "Audio output and input on Linux (ALSA) and Windows (WASAPI) for aethergate, over cpal"
+readme = "../../README.md"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

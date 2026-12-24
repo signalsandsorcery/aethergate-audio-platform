@@ -1,6 +1,7 @@
 [package]
 name = "aethergate-coreaudio"
-description = "A CoreAudio output backend for aethergate: the device's own IO thread, its channel names, latency and overloads"
+description = "Audio output and input on macOS for aethergate, on the device's own audio thread, with its channel names, latency and overloads"
+readme = "../../README.md"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

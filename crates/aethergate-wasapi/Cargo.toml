@@ -1,6 +1,7 @@
 [package]
 name = "aethergate-wasapi"
-description = "A WASAPI input backend for aethergate: shared-mode, event-driven capture on Windows, its losses counted, the microphone privacy setting read first"
+description = "Audio input on Windows (WASAPI, shared mode) for aethergate: it counts what was lost, and reads the microphone privacy setting first"
+readme = "../../README.md"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
