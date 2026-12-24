@@ -111,6 +111,16 @@ impl World {
             l.device == id || l.via_default
         });
     }
+
+    /// The device is pulled out, and the default moves on before the device leaves the list.
+    fn unplug_late(&self, id: &str, to: &str, after: Duration) {
+        self.move_default(to);
+        std::thread::sleep(after);
+        for d in self.devices.lock().unwrap().iter_mut() {
+            d.2 &= d.0 != id;
+        }
+        self.end(cpal::ErrorKind::DeviceNotAvailable, 1, |l| l.device == id);
+    }
 }
 
 /// The scripted host, and one of its devices (the same type, as cpal's custom host wants one `Clone` type).
@@ -631,6 +641,34 @@ fn a_lost_default_is_held_or_plays_on_as_asked() {
         assert!(!o.stream.is_held());
         plays_on(&o);
         // The default's move, seen after the loss, moves nothing more.
+        std::thread::sleep(Duration::from_millis(1_200));
+        assert_eq!(o.stream.grant().generation, 1, "{after:?}");
+        o.stream.close();
+    }
+}
+
+/// The same, with the two notices the other way round: the default moves first, and a moment later the device leaves
+/// the list. Taking headphones off must not start the speakers in this order either. (`--cfg mutant_cpal_moves_at_once`
+/// fails it.)
+#[test]
+fn a_default_that_moves_before_its_device_leaves_is_a_loss() {
+    for after in [AfterLoss::Hold, AfterLoss::Continue] {
+        let world = World::new();
+        let o = open(&world, DeviceChoice::Default, recreate(after));
+        let at = o.seen.calls.load(Ordering::SeqCst);
+        world.unplug_late("a", "b", Duration::from_millis(80));
+        let (on, _, generation, cause) = regranted(&o);
+        assert_eq!((on, generation), (id("b"), 1), "{after:?}");
+        if after == AfterLoss::Hold {
+            assert_eq!(cause, Event::Lost(id("a")));
+            assert!(o.stream.is_held());
+            rests(&o);
+            // A call that was under way as the device went may still have ended; none came on the speakers.
+            assert!(o.seen.calls.load(Ordering::SeqCst) <= at + 2);
+            o.stream.release_hold();
+        }
+        assert!(!o.stream.is_held());
+        plays_on(&o);
         std::thread::sleep(Duration::from_millis(1_200));
         assert_eq!(o.stream.grant().generation, 1, "{after:?}");
         o.stream.close();
