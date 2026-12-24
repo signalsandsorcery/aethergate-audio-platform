@@ -86,6 +86,13 @@ fn the_real_output_places_its_calls() {
         .expect("the default render endpoint opens");
     let nominal = f64::from(s.granted().rate);
     std::thread::sleep(Duration::from_secs(10));
+    let now = s.grant();
+    let waits = now.latency.output_queue_frames;
+    println!(
+        "calls of {} frames wait {waits:?} for the device",
+        now.period_frames
+    );
+    assert!(waits.is_some_and(|w| w > now.period_frames), "{waits:?}");
     s.close();
     let (meter, lead) = *seen.lock().unwrap();
     let rate = meter.rate().expect("ten seconds of calls");

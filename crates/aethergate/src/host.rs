@@ -1,6 +1,6 @@
 //! The traits a backend implements and an app calls, the stream handle, the event channel and the counters.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
 use crate::{
@@ -273,6 +273,7 @@ pub struct Stream {
     ended: Option<Arc<Mutex<Option<Event>>>>,
     current: Option<Arc<Mutex<Granted>>>,
     held: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
+    queue: Option<Arc<AtomicU32>>,
     pause: Option<Pause>,
     close: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -296,6 +297,7 @@ impl Stream {
             ended: None,
             current: None,
             held: None,
+            queue: None,
             pause: None,
             close: Some(Box::new(close)),
         }
@@ -368,12 +370,27 @@ impl Stream {
         self
     }
 
-    /// The grant the stream runs on now: the opening grant, or the last regrant's ([`crate::Event::Regranted`]).
+    /// Report how many frames wait between the callback and the device through [`Stream::grant`]
+    /// ([`crate::LatencyReport::output_queue_frames`]). The callback writes `frames` once it knows; 0 is not known yet, or
+    /// not any more after a regrant.
+    pub fn measuring_queue(mut self, frames: Arc<AtomicU32>) -> Stream {
+        self.queue = Some(frames);
+        self
+    }
+
+    /// The grant the stream runs on now: the opening grant, or the last regrant's ([`crate::Event::Regranted`]), with
+    /// what was measured since ([`crate::LatencyReport::output_queue_frames`]).
     pub fn grant(&self) -> Granted {
-        match &self.current {
+        let mut now = match &self.current {
             Some(c) => c.lock().unwrap_or_else(PoisonError::into_inner).clone(),
             None => self.granted.clone(),
+        };
+        if let Some(frames) = self.queue.as_ref().map(|q| q.load(Ordering::Acquire))
+            && frames > 0
+        {
+            now.latency.output_queue_frames = Some(frames);
         }
+        now
     }
 
     /// The stream was recreated on a new default device after its device was lost, under [`crate::AfterLoss::Hold`]:

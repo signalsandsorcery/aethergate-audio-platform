@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `aethergate-cpal` measures how long the sound of a call waits for the device, and `Stream::grant` has it as
+  `LatencyReport::output_queue_frames` within a second of the start; until then, and in `Stream::granted`, it is `None`. On
+  Windows a call of 480 frames was seen to wait about 1650, where `buffer_frames` says 480. It is found once and does not
+  change until a regrant. A backend gives its own through the new `Stream::measuring_queue`.
 - `aethergate::align`, for an app that records over what it plays. `align` finds the input frame that was captured as an
   output frame was heard, from the calls of both streams on one clock and the latencies of their grants; it says how
   many calls it used and how far they were spread. `Laid` lays the input down by its device frames, with silence of the
