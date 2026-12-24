@@ -59,6 +59,8 @@ struct World {
     routes: AtomicBool,
     /// Every start of a stream opened by id is followed by a notice of a new rate, which is the old one.
     echoes: AtomicBool,
+    /// The frames that wait for the device as a call begins, once its buffer is full.
+    waiting: AtomicU64,
     /// The devices that sound came out of.
     heard: Mutex<BTreeSet<String>>,
 }
@@ -395,12 +397,22 @@ impl DeviceTrait for Sim {
         let thread = std::thread::spawn(move || {
             let mut buffer = vec![0.0f32; frames as usize * 2];
             let zero = cpal::StreamInstant::ZERO;
-            let info = cpal::OutputCallbackInfo::new(cpal::OutputStreamTimestamp {
-                callback: zero,
-                playback: zero,
-            });
+            let mut calls = 0;
             while !ended.load(Ordering::Acquire) {
                 if plays.load(Ordering::Acquire) && !died.load(Ordering::Acquire) {
+                    // As measured on Windows: the first calls fill the buffer, and then the wait wanders a little.
+                    let full = world.waiting.load(Ordering::Acquire) as f64;
+                    let wait = if calls < 4 {
+                        full * f64::from(calls) / 4.0
+                    } else {
+                        (full + [0.0, 9.0, -9.0, 20.0, -20.0][calls as usize % 5]).max(0.0)
+                    };
+                    calls += 1;
+                    let info = cpal::OutputCallbackInfo::new(cpal::OutputStreamTimestamp {
+                        callback: zero,
+                        playback: zero
+                            + Duration::from_secs_f64(wait / f64::from(config.sample_rate)),
+                    });
                     let (data, len) = (buffer.as_mut_ptr().cast(), buffer.len());
                     // SAFETY: `data` points at `len` f32 samples that nothing else uses until the call returns.
                     let mut data =
@@ -1146,6 +1158,42 @@ impl Bench for WorldBench {
     fn starts(&self) -> Option<u64> {
         None
     }
+}
+
+/// How long a call's sound waits for the device is measured, once, and stands in the stream's running grant; the grant of
+/// the open stays what it was. A device that the stream moves to is measured anew.
+#[test]
+fn a_device_that_holds_more_than_a_period_says_so_in_the_running_grant() {
+    let world = World::new();
+    let o = open(&world, DeviceChoice::Default, recreate(AfterLoss::Continue));
+    let period = o.stream.granted().period_frames;
+    let holds = |more: u32| {
+        world
+            .waiting
+            .store(u64::from(period + more), Ordering::Release);
+    };
+    let waits = || o.stream.grant().latency.output_queue_frames;
+    // The scripted device says 0 until now, which is no answer.
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(waits(), None);
+    holds(576);
+    world.move_default("b");
+    until("the first move", || o.stream.grant().generation == 1);
+    until("the wait is found", || waits().is_some());
+    let near = |found: Option<u32>, frames: u32| found.is_some_and(|f| f.abs_diff(frames) <= 1);
+    assert!(near(waits(), period + 576), "{:?}", waits());
+    assert_eq!(o.stream.granted().latency.output_queue_frames, None);
+    assert_eq!(o.stream.grant().latency.buffer_frames, Some(period));
+    // It does not follow the device from call to call.
+    let once = waits();
+    holds(700);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(waits(), once);
+    world.move_default("a");
+    until("the second move", || o.stream.grant().generation == 2);
+    assert_ne!(waits(), once, "the old device's");
+    until("the wait is found again", || waits().is_some());
+    assert!(near(waits(), period + 700), "{:?}", waits());
 }
 
 /// The contract's checks of a broken stream. (`--cfg mutant_cpal_broke_always_lost` fails it.)

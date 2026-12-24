@@ -11,7 +11,9 @@
 //!
 //! 1. **When does output frame `f` sound?** A call that renders frames `f..f+n` begins about `n` frames before `f`
 //!    reaches the device, and the device adds its own latency. So `heard(f) = line_out + f/rate + latency_out`, where
-//!    `latency_out` is the call's buffer plus what the device reports, and `line_out` is the call start of frame 0.
+//!    `latency_out` is what waits in front of the device where that was measured
+//!    ([`crate::LatencyReport::output_queue_frames`]) and the call's buffer elsewhere, plus what the device reports, and
+//!    `line_out` is the call start of frame 0.
 //! 2. **When was input frame `g` captured?** A call that brings frames `g..g+m` begins once all of them are in, plus
 //!    the device's reported input latency. So `captured(g) = line_in + g/rate − latency_in`, where `line_in` is the
 //!    call start of frame 0 (the call that ends at frame 0). Where the backend gives each call's capture time
@@ -77,14 +79,15 @@ pub struct StreamFacts {
 }
 
 impl StreamFacts {
-    /// The output facts of `g`.
+    /// The output facts of `g`. Take the running grant ([`crate::Stream::grant`]), a second after the start: it has the
+    /// wait that was measured, where a backend measures it, and on Windows that is several periods.
     pub fn output(g: &Granted) -> StreamFacts {
         let l = &g.latency;
         StreamFacts {
             rate: g.rate,
-            latency_frames: l.buffer_frames.unwrap_or(g.period_frames)
-                + l.output_device_frames.unwrap_or(0)
-                + l.output_safety_frames.unwrap_or(0),
+            latency_frames: l.output_queue_frames.unwrap_or_else(|| {
+                l.buffer_frames.unwrap_or(g.period_frames) + l.output_safety_frames.unwrap_or(0)
+            }) + l.output_device_frames.unwrap_or(0),
             capture_time: false,
         }
     }
@@ -652,6 +655,9 @@ mod tests {
         g.latency.input_safety_frames = Some(8);
         g.capture_time = true;
         assert_eq!(StreamFacts::output(&g).latency_frames, 632);
+        // What was measured counts in place of the buffer and the safety offset, not on top of them.
+        g.latency.output_queue_frames = Some(1_650);
+        assert_eq!(StreamFacts::output(&g).latency_frames, 1_750);
         assert!(!StreamFacts::output(&g).capture_time);
         let input = StreamFacts::input(&g, false);
         assert_eq!((input.latency_frames, input.capture_time), (78, true));

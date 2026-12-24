@@ -70,7 +70,7 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 #![forbid(unsafe_code)]
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
@@ -784,6 +784,49 @@ impl Pace for RealPace {
     }
 }
 
+/// The first calls of an output fill the device's buffer, and the wait grows with each of them.
+const FILLING_CALLS: usize = 8;
+/// The calls whose middle wait is the stream's.
+const SETTLING_CALLS: usize = 32;
+
+/// How long an output's calls wait for the device ([`aethergate::LatencyReport::output_queue_frames`]): found once, after
+/// the start, because the wait itself wanders by a millisecond for as long as the stream runs.
+struct Settling {
+    calls: usize,
+    waits: [u32; SETTLING_CALLS],
+    /// Where the stream's handle reads it; 0 until it is found.
+    found: Arc<AtomicU32>,
+}
+
+impl Settling {
+    fn new(found: Arc<AtomicU32>) -> Settling {
+        found.store(0, Ordering::Release);
+        Settling {
+            calls: 0,
+            waits: [0; SETTLING_CALLS],
+            found,
+        }
+    }
+
+    /// One call, whose first frame is at the device in `frames` frames. Arithmetic only.
+    fn call(&mut self, frames: u32) {
+        let Some(at) = self.calls.checked_sub(FILLING_CALLS) else {
+            self.calls += 1;
+            return;
+        };
+        let Some(wait) = self.waits.get_mut(at) else {
+            return;
+        };
+        *wait = frames;
+        self.calls += 1;
+        if at + 1 == SETTLING_CALLS {
+            self.waits.sort_unstable();
+            self.found
+                .store(self.waits[SETTLING_CALLS / 2], Ordering::Release);
+        }
+    }
+}
+
 /// One stream's callback state, shared by the output and input closures.
 struct Callback {
     /// The stream's runner, once this callback has taken it from `slot`. One cpal stream is built for every open of
@@ -802,6 +845,7 @@ struct Callback {
     device_frame: u64,
     /// When the current call's first frame is at the device ([`IoTime::device_ns`]).
     device_ns: Option<u64>,
+    settling: Settling,
     /// When the last recorded frame ended ([`IoTime::device_ns`]'s clock); none before the first call and after a pause.
     recorded_until: Option<u64>,
     /// Set by a pause: the time until the next call is not a loss.
@@ -876,8 +920,18 @@ impl Callback {
     /// Notes when the next call's first frame is at the device, from cpal's two times of the call. Their clocks differ by
     /// system (some start with the stream), so only the distance between them is used, on the host's clock.
     ///
-    /// Mutation `mutant_cpal_device_time_ignored`: the call's own time is taken for the device's.
+    /// Mutation `mutant_cpal_device_time_ignored`: the call's own time is taken for the device's. Mutation
+    /// `mutant_cpal_one_period_reported`: an output is said to wait one period, whatever the device says.
     fn at_device(&mut self, direction: Direction, away: Duration) {
+        if direction == Direction::Output {
+            let frames = away.as_nanos() * u128::from(self.rate) / 1_000_000_000;
+            self.settling
+                .call(if cfg!(mutant_cpal_one_period_reported) {
+                    self.period
+                } else {
+                    u32::try_from(frames).unwrap_or(u32::MAX)
+                });
+        }
         let now = clock::ticks_to_ns(clock::host_ticks());
         let away = if cfg!(mutant_cpal_device_time_ignored) {
             0
@@ -1082,6 +1136,8 @@ struct Wiring {
     clockless: Arc<AtomicBool>,
     /// Set by a pause, read by the callback's count of lost frames ([`Callback::lost`]).
     was_paused: Arc<AtomicBool>,
+    /// See [`Settling::found`].
+    queue: Arc<AtomicU32>,
     owner: mpsc::Sender<Ask>,
 }
 
@@ -1107,6 +1163,7 @@ fn build_for(
         scratch: vec![0.0; plan.period as usize * channels * SCRATCH_PERIODS],
         device_frame: 0,
         device_ns: None,
+        settling: Settling::new(w.queue.clone()),
         // A stream opened again starts here: the time without a device is a regrant, not a loss.
         recorded_until: None,
         was_paused: w.was_paused.clone(),
@@ -1608,6 +1665,7 @@ impl Host for CpalHost {
         {
             *LAST_OWNER.lock().unwrap_or_else(PoisonError::into_inner) = Some(ask_tx.clone());
         }
+        let queue = Arc::new(AtomicU32::new(0));
         let wiring = Wiring {
             counters: counters.clone(),
             control: control.clone(),
@@ -1617,6 +1675,7 @@ impl Host for CpalHost {
             role_tx,
             clockless: Arc::new(AtomicBool::new(false)),
             was_paused: Arc::new(AtomicBool::new(false)),
+            queue: queue.clone(),
             owner: ask_tx.clone(),
         };
         let notice_sink = self.events.lock().unwrap().clone();
@@ -1882,6 +1941,7 @@ impl Host for CpalHost {
         })
         .reporting_end(ended)
         .regranting(current, held)
+        .measuring_queue(queue)
         .pausing(move |pause| {
             let (done, answer) = mpsc::sync_channel(1);
             let gone = || host_backend("the device does not answer");
@@ -2295,6 +2355,7 @@ mod tests {
             scratch: vec![0.0; period as usize * 2 * SCRATCH_PERIODS],
             device_frame: 0,
             device_ns: None,
+            settling: Settling::new(Arc::default()),
             recorded_until: None,
             was_paused: Arc::new(AtomicBool::new(false)),
             discontinuity: Arc::new(AtomicBool::new(false)),

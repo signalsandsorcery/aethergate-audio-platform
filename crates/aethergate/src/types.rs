@@ -303,13 +303,20 @@ pub struct RtJoinToken(pub Vec<u8>);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LatencyReport {
-    /// Measured: frames written minus the device clock's position (the audio queued between callback and device).
+    /// Measured: frames written minus the device clock's position, as a call begins (the audio queued between callback
+    /// and device). Where there is one, from the callback to the speaker is this and [`Self::output_device_frames`].
+    /// A device can hold far more than one period: several on Windows.
+    ///
+    /// It can be measured only while the stream runs, so it is not in the grant of the open
+    /// ([`crate::Stream::granted`]): [`crate::Stream::grant`] has it once it has settled, within a second, and it does
+    /// not change again until a regrant.
     pub output_queue_frames: Option<u32>,
     /// Reported by the device: the time from a block's device position ([`IoTime::device_frame`]) to the speaker, which
     /// no host can measure. It does not include the safety offset.
     pub output_device_frames: Option<u32>,
     /// Reported by the device: how far ahead of its position it wants audio delivered (its safety offset). From the
-    /// callback to the speaker is this, [`Self::buffer_frames`] and [`Self::output_device_frames`] together.
+    /// callback to the speaker is this, [`Self::buffer_frames`] and [`Self::output_device_frames`] together, where
+    /// [`Self::output_queue_frames`] is not measured.
     pub output_safety_frames: Option<u32>,
     /// The period the callback renders ahead.
     pub buffer_frames: Option<u32>,
@@ -465,6 +472,11 @@ pub struct IoTime {
     ///
     /// CoreAudio's time leaves the device's own latency out ([`Granted::latency`]). Other systems may count some of it
     /// in, so compare times of one device, not of two.
+    ///
+    /// It can lie several periods after the call, and the distance is not the same for every call: the first calls of an
+    /// output fill the device's buffer, and each waits longer than the one before; after that it wanders by about a
+    /// millisecond. So take each call's own time, or the settled wait ([`LatencyReport::output_queue_frames`]), never the
+    /// first call's distance and never one period.
     ///
     /// On Windows, cpal's time for an output is the sound that is waiting in the stream's buffer plus the latency that
     /// the system names for the stream. Many drivers name 0, so what the driver and the converter add themselves is not
