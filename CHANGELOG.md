@@ -2,15 +2,20 @@
 
 ## Unreleased
 
+- Fixed: `aethergate-web` gave the process of an output stream an `Io::input` full of zeros. It is empty now, as the type says,
+  and `Counters::input_silent_frames` no longer rises in an app that records nothing.
 - `aethergate-web`: calls that come late are counted in a browser. `WebRunner::render_quantum_at` takes the time of the call,
   finds the device's period from the calls, and `Counters::late` rises as it does elsewhere; one hold can count twice in
   WebKit, which rests after it has caught up. `render_quantum` is unchanged: it makes its time from the frames, and by that
   no call is late. `js/engine-worklet.js` gives the engine's `render` the
-  time as a second argument, which an engine can leave out. `WebRunner::counters` gives the counters out.
+  time as a second argument, which an engine can leave out. `WebRunner::counters` gives the counters out, and
+  `WebRunner::period_frames` the period.
 - `Granted::device_time`: whether a backend's calls carry `IoTime::device_ns` (`aethergate-cpal`, `aethergate-coreaudio` and
   `aethergate-wasapi`), and `contract::device_times_are_on_the_hosts_clock`, which a backend's tests call with the host's
   clock. `RateMeter` and `drift_ppm` measure from those times how far two devices drift apart, such as a microphone and a
   loudspeaker. Nothing is resampled.
+- `aethergate-coreaudio`'s `simulator`: `SimDevice::on_host_clock` gives a scripted device's calls times on the computer's own
+  clock, so the device-time check runs on it too.
 - `Runner::set_late_period`: the period that `Counters::late` goes by, for a host that learns it after the open.
 - `aethergate-web`: a ready AudioWorklet for an engine compiled to WebAssembly (`js/engine-worklet.js`), and the page's side
   of it (`js/engine.js`): `openEngine`, and `heard()` for the step that is at the loudspeaker now. `StepAnnouncer` finds the
@@ -73,9 +78,10 @@
   `CpalHost::from_factory`.
 - `aethergate-cpal`: an `OnChange::Recreate` stream on the system default follows the default when it moves, which
   it also looks at every 500 ms. The default is still opened through cpal's default-device handle, which on Windows
-  keeps the stream playing through a change of the device's format (a stream opened by id ends there). A default move
-  ends a stream on the handle: an `OnChange::Stop` stream now ends with `Event::ResetRequest` (it was `Event::Lost`;
-  its device is still there).
+  keeps the stream playing through a change of the device's format (a stream opened by id ends there). On Windows a
+  default move ends a stream on the handle: an `OnChange::Stop` stream now ends with `Event::ResetRequest` (it was
+  `Event::Lost`; its device is still there). A limit on macOS: the system itself moves an output on the handle to the
+  new default, so an `OnChange::Stop` stream plays on there, and one that is to be held can be heard until the next look.
 - `aethergate-wasapi` recreates: an `OnChange::Recreate` input whose client was invalidated while its endpoint is
   still listed (a format change) is opened again on it, and one on the system default follows the default when it
   moves or its endpoint is lost. The capture thread does it itself, outside the capture loop, which gains two flag

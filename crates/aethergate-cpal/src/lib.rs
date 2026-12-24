@@ -28,9 +28,13 @@
 //!   is to take the runner from a slot on its first call and give it back when its cpal stream is dropped; no later
 //!   call does anything new. A stream that follows the system default looks at it every 500 ms.
 //! - **The system default is opened through cpal's default-device handle.** On Windows that keeps a default stream
-//!   playing through a change of its device's format, which ends a stream opened by id. When the default moves, cpal
-//!   ends a stream on the handle; a stream that follows the default is opened on the new one (the move is its cause),
-//!   and one that does not ends with [`aethergate::Event::ResetRequest`], its device still being there.
+//!   playing through a change of its device's format, which ends a stream opened by id. There,
+//!   when the default moves, cpal ends a stream on the handle; a stream that follows the default is opened on the new
+//!   one (the move is its cause), and one that does not ends with [`aethergate::Event::ResetRequest`], its device still
+//!   being there.
+//! - **A limit on macOS:** the system itself moves an output on the default handle to the new default, so an
+//!   [`aethergate::OnChange::Stop`] stream plays on there with the old device in its grant, and one that is to be held
+//!   after a loss can be heard on the new device until the next 500 ms look; `aethergate-coreaudio` stays on its device.
 //! - **A stream** lives on its own owner thread (a cpal stream is not `Send` everywhere); closing it drops the cpal
 //!   stream there, which returns only after the callback in flight, so nothing is called after `close`.
 //! - **A device that dies without a word** (a sound server that was killed) stops calling. The owner thread notices
@@ -172,7 +176,7 @@ impl CpalHost {
 ///
 /// The system default is opened through cpal's default-device handle. On Windows that is the stream routing every
 /// player relies on: the system keeps a stream on the default role playing through a change of the device's format,
-/// which ends a stream opened on the device by id. What the handle costs is that the stream ends when the default
+/// which ends a stream opened on the device by id. What the handle costs there is that the stream ends when the default
 /// moves; the stream's owner reads that end as the move, which a `Recreate` stream follows and which ends a `Stop`
 /// stream with `ResetRequest`. `--cfg mutant_cpal_default_by_id` opens the default through its id: the format-change
 /// test fails.
