@@ -669,10 +669,12 @@ fn an_input_that_stops_being_called_is_lost_but_a_paused_one_is_not() {
         events.recv_timeout(Duration::from_millis(1_500)).is_err(),
         "a pause is not a loss"
     );
+    let at = stream.counters().read().callbacks;
     stream.resume().unwrap();
     wait("a call after the pause", || {
-        !stream.is_stopped() && stream.counters().read().late == 0
+        stream.counters().read().callbacks > at
     });
+    assert!(!stream.is_stopped());
     fake.mic(|d| d.stalled = true);
     assert_eq!(
         events.recv_timeout(Duration::from_secs(10)).unwrap(),
@@ -1149,43 +1151,408 @@ impl contract::Bench for SimBench {
     }
 }
 
-/// The contract's scripted check that a backend passes without [`OnChange::Recreate`]. When this one recreates its
-/// streams, this becomes `contract::all_scripted`.
+/// The contract's checks on a scripted device: why a broken stream ended, and that a held one rests.
 #[test]
-fn a_broken_stream_says_why_as_the_contract_asks() {
+fn a_changed_device_keeps_the_contract() {
     for (dir, channels) in [(Direction::Output, 3), (Direction::Input, 2)] {
         let expect = Expect::new(DeviceChoice::Default, dir, 22_050, channels, 512);
-        contract::a_broken_stream_says_why(|| SimBench::new(dir), &expect);
+        contract::all_scripted(|| SimBench::new(dir), &expect);
     }
 }
 
-/// This backend does not recreate streams yet. One that asks for it stops like any other and says why, so the app
-/// can open it again; it never plays on, or records, on a device that nobody chose.
-#[test]
-fn a_stream_that_asks_to_be_recreated_stops() {
-    for unplugged in [false, true] {
-        let bench = SimBench::new(Direction::Output);
-        let mut request = output();
-        request.on_change = OnChange::recreate();
-        let stream = bench.host.open(&request, numbered()).unwrap();
-        let before = contract::Bench::starts(&bench);
-        match unplugged {
-            true => contract::Bench::unplug(&bench),
-            false => contract::Bench::end_while_listed(&bench),
-        }
-        wait("the end of the stream", || stream.is_stopped());
-        let id = DeviceId(SPEAKERS.into());
-        let why = match unplugged {
-            true => Event::Lost(id),
-            false => Event::Changed {
-                id,
-                what: Change::Rate(44_100),
-            },
+/// A stream on the first default of a bench, opened to be recreated, and the events of its host.
+struct Following {
+    bench: SimBench,
+    stream: Stream,
+    events: std::sync::mpsc::Receiver<Event>,
+    flags: Arc<AtomicU64>,
+    _watch: Watch,
+}
+
+impl Following {
+    fn with(
+        dir: Direction,
+        after: AfterLoss,
+        ask: impl FnOnce(&SimBench, &mut OpenRequest),
+    ) -> Following {
+        let bench = SimBench::new(dir);
+        let (sink, events) = EventSink::channel(64);
+        let watch = bench.host.watch(sink).unwrap();
+        let mut request = OpenRequest::new(dir);
+        request.on_change = OnChange::Recreate {
+            after_lost_default: after,
         };
-        assert_eq!(stream.ended_by(), Some(why));
-        assert!(!stream.is_held(), "nothing waits to be released");
-        thread::sleep(Duration::from_millis(250));
-        assert_eq!(contract::Bench::starts(&bench), before, "started again");
-        stream.close();
+        ask(&bench, &mut request);
+        let flags = Arc::new(AtomicU64::new(0));
+        let process = Box::new(Numbered(flags.clone()));
+        let stream = bench.host.open(&request, process).unwrap();
+        let f = Following {
+            bench,
+            stream,
+            events,
+            flags,
+            _watch: watch,
+        };
+        f.plays_on("the first calls");
+        f
     }
+
+    fn new(dir: Direction, after: AfterLoss) -> Following {
+        Following::with(dir, after, |_, _| {})
+    }
+
+    fn sim(&self) -> &SimulatedCoreAudio {
+        &self.bench.fake.sim
+    }
+
+    fn plays_on(&self, what: &str) {
+        let at = self.stream.counters().read().frames;
+        wait(what, || self.stream.counters().read().frames > at);
+    }
+
+    /// The next new grant and its cause.
+    fn regranted(&self) -> (Granted, Event) {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            match self.events.recv_timeout(left).expect("a new grant") {
+                Event::Regranted { granted, cause, .. } => return (*granted, *cause),
+                _ => assert!(!self.stream.is_stopped(), "the stream ended"),
+            }
+        }
+    }
+
+    /// No other new grant and no end within `time`.
+    fn stays_as_it_is(&self, time: Duration) {
+        thread::sleep(time);
+        assert_eq!(self.stream.ended_by(), None);
+        let more = |e: &Event| matches!(e, Event::Regranted { .. });
+        assert!(!self.events.try_iter().any(|e| more(&e)), "opened again");
+    }
+
+    fn lost(&self) -> Event {
+        Event::Lost(self.stream.granted().device.clone())
+    }
+
+    fn close(self) {
+        let sim = self.sim().clone();
+        self.stream.close();
+        assert!(self.bench.fake.idle());
+        assert_eq!(sim.io_procs(self.bench.other), 0);
+        assert!(!sim.listening(self.bench.other));
+    }
+}
+
+#[test]
+fn a_changed_rate_opens_the_stream_again() {
+    let f = Following::new(Direction::Output, AfterLoss::Hold);
+    f.bench.fake.speakers(|d| d.rate = 44_100);
+    let (granted, cause) = f.regranted();
+    let rate = Change::Rate(44_100);
+    assert!(matches!(cause, Event::Changed { what, .. } if what == rate));
+    assert_eq!((granted.rate, granted.generation), (44_100, 1));
+    assert_eq!(f.stream.grant(), granted);
+    assert_eq!(f.stream.granted().rate, 48_000, "the first grant is kept");
+    assert!(!f.stream.is_held());
+    f.plays_on("calls at the new rate");
+    let flags = u64::from(CLOCK_RESET | DISCONTINUITY);
+    assert_eq!(f.flags.load(Ordering::Relaxed), flags);
+    f.close();
+}
+
+#[test]
+fn a_stream_takes_another_apps_rate_when_they_would_change_it_for_ever() {
+    let ask = |_: &SimBench, r: &mut OpenRequest| {
+        (r.rate, r.configure) = (Want::Prefer(48_000), Configure::MayConfigure);
+    };
+    let f = Following::with(Direction::Output, AfterLoss::Hold, ask);
+    let others = || f.bench.fake.speakers(|d| d.rate = 44_100);
+    others();
+    assert_eq!(f.regranted().0.rate, 48_000, "its own rate once more");
+    others();
+    let (granted, _) = f.regranted();
+    assert_eq!(granted.rate, 44_100, "the other app's");
+    assert!(granted.fallback.unwrap().contains("44100 Hz is taken"));
+    assert_eq!(f.bench.fake.writes(), [48_000]);
+    f.plays_on("calls at the other app's rate");
+    // Much later it is no longer a quarrel.
+    thread::sleep(Duration::from_millis(2_100));
+    f.bench.fake.speakers(|d| d.rate = 48_000);
+    assert_eq!(f.regranted().0.rate, 48_000);
+    others();
+    assert_eq!(f.regranted().0.rate, 48_000);
+    assert_eq!(f.bench.fake.writes(), [48_000, 48_000]);
+    f.close();
+}
+
+#[test]
+fn a_required_rate_that_another_app_keeps_changing_ends_the_stream() {
+    let ask = |_: &SimBench, r: &mut OpenRequest| {
+        (r.rate, r.configure) = (Want::Require(48_000), Configure::MayConfigure);
+    };
+    let f = Following::with(Direction::Output, AfterLoss::Hold, ask);
+    f.bench.fake.speakers(|d| d.rate = 44_100);
+    assert_eq!(f.regranted().0.rate, 48_000);
+    f.bench.fake.speakers(|d| d.rate = 44_100);
+    wait("the end of the stream", || f.stream.is_stopped());
+    let why = f.stream.ended_by();
+    assert!(matches!(why, Some(Event::Changed { what, .. }) if what == Change::Rate(44_100)));
+    f.close();
+}
+
+#[test]
+fn a_paused_stream_stays_paused_on_its_new_device() {
+    for dir in [Direction::Output, Direction::Input] {
+        let f = Following::new(dir, AfterLoss::Hold);
+        f.stream.pause().unwrap();
+        let starts = contract::Bench::starts(&f.bench);
+        f.sim().set_default(dir, Some(f.bench.other));
+        let (granted, cause) = f.regranted();
+        assert_eq!(granted.device, DeviceId("sim-8".into()));
+        assert_eq!(cause, Event::DefaultChanged { direction: dir });
+        f.stays_as_it_is(Duration::from_millis(300));
+        assert_eq!(contract::Bench::starts(&f.bench), starts, "started");
+        f.stream.resume().unwrap();
+        f.plays_on("calls after the pause");
+        assert_eq!(contract::Bench::starts(&f.bench), starts.map(|n| n + 1));
+        assert!(f.sim().is_running(f.bench.other));
+        f.close();
+    }
+}
+
+/// The default moves first, and the device goes away a moment later: headphones that are pulled out.
+#[test]
+fn a_device_that_leaves_after_the_default_moved_is_lost() {
+    for dir in [Direction::Output, Direction::Input] {
+        let f = Following::new(dir, AfterLoss::Hold);
+        f.sim().set_default(dir, Some(f.bench.other));
+        thread::sleep(Duration::from_millis(120));
+        f.sim().unplug(f.bench.first());
+        assert_eq!(f.regranted().1, f.lost());
+        assert!(f.stream.is_held());
+        f.stays_as_it_is(Duration::from_millis(300));
+        assert!(
+            !f.sim().is_running(f.bench.other),
+            "nothing starts by itself"
+        );
+        f.stream.release_hold();
+        f.plays_on("calls after the hold");
+        f.close();
+    }
+}
+
+#[test]
+fn a_moved_default_is_followed_and_never_held() {
+    for after in [AfterLoss::Hold, AfterLoss::Continue] {
+        let f = Following::new(Direction::Output, after);
+        f.sim().set_default(Direction::Output, Some(f.bench.other));
+        let direction = Direction::Output;
+        assert_eq!(f.regranted().1, Event::DefaultChanged { direction });
+        assert!(!f.stream.is_held());
+        f.plays_on("calls on the new default");
+        assert!(f.sim().is_running(f.bench.other));
+        f.stays_as_it_is(Duration::from_millis(300));
+        f.close();
+    }
+}
+
+/// The device goes away first, and the system names another default a moment later.
+#[test]
+fn a_lost_device_waits_for_the_next_default() {
+    for after in [AfterLoss::Hold, AfterLoss::Continue] {
+        let f = Following::new(Direction::Output, after);
+        f.sim().unplug(f.bench.fake.speakers);
+        thread::sleep(Duration::from_millis(300));
+        f.sim().set_default(Direction::Output, Some(f.bench.other));
+        assert_eq!(f.regranted().1, f.lost());
+        assert_eq!(f.stream.is_held(), after == AfterLoss::Hold);
+        f.stream.release_hold();
+        f.plays_on("calls on the next default");
+        f.close();
+    }
+}
+
+#[test]
+fn without_another_device_the_stream_ends_as_lost() {
+    let f = Following::new(Direction::Output, AfterLoss::Hold);
+    f.sim().unplug(f.bench.fake.speakers);
+    f.sim().set_default(Direction::Output, None);
+    wait("the end of the stream", || f.stream.is_stopped());
+    assert_eq!(f.stream.ended_by(), Some(f.lost()));
+    f.close();
+}
+
+/// Only the rate had changed when the stream began to leave its device, which then goes away before it has stopped.
+#[test]
+fn a_device_lost_while_its_stream_is_opened_again_holds_it() {
+    let f = Following::new(Direction::Output, AfterLoss::Hold);
+    f.bench.fake.speakers(|d| {
+        d.stop_takes = Duration::from_millis(500);
+        d.rate = 44_100;
+    });
+    let stops = |c: &SimCall| matches!(c, SimCall::Stop(_));
+    wait("the stop", || f.sim().calls().iter().any(stops));
+    contract::Bench::unplug(&f.bench);
+    assert_eq!(f.regranted().1, f.lost());
+    assert!(f.stream.is_held());
+    f.stays_as_it_is(Duration::from_millis(300));
+    assert!(!f.sim().is_running(f.bench.other));
+    f.close();
+}
+
+#[test]
+fn a_device_that_will_not_stop_ends_its_stream() {
+    let f = Following::new(Direction::Output, AfterLoss::Continue);
+    f.bench.fake.speakers(|d| {
+        d.stop_takes = Duration::from_secs(4);
+        d.rate = 44_100;
+    });
+    let stops = |c: &SimCall| matches!(c, SimCall::Stop(_));
+    wait("the stop", || f.sim().calls().iter().any(stops));
+    let began = Instant::now();
+    wait("the end of the stream", || f.stream.is_stopped());
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(3), "looked alive for {took:?}");
+    assert_eq!(f.stream.ended_by(), Some(f.lost()));
+    f.close();
+}
+
+#[test]
+fn an_input_at_rest_is_not_a_lost_one() {
+    let f = Following::new(Direction::Input, AfterLoss::Hold);
+    contract::Bench::unplug(&f.bench);
+    f.regranted();
+    f.stays_as_it_is(Duration::from_millis(1_600));
+    assert!(f.stream.is_held());
+    f.stream.release_hold();
+    f.plays_on("calls after the hold");
+    f.close();
+}
+
+/// Some wireless microphones need many seconds for their first call, also when a stream moves to them.
+#[test]
+fn a_reopened_input_may_start_as_slowly_as_the_first() {
+    let slow = |b: &SimBench, _: &mut OpenRequest| {
+        b.fake.sim.edit(b.other, |d| d.stalled = true);
+    };
+    let f = Following::with(Direction::Input, AfterLoss::Continue, slow);
+    contract::Bench::unplug(&f.bench);
+    f.regranted();
+    f.stays_as_it_is(Duration::from_millis(1_600));
+    f.sim().edit(f.bench.other, |d| d.stalled = false);
+    f.plays_on("calls from the slow microphone");
+    f.close();
+}
+
+/// Takes some of every call's time, so that a stop often meets a call.
+struct Busy(Arc<AtomicU64>);
+
+impl Process for Busy {
+    fn prepare(&mut self, _: &Granted) {}
+    fn process(&mut self, io: &mut Io<'_>) {
+        let began = Instant::now();
+        while began.elapsed() < Duration::from_millis(3) {
+            std::hint::spin_loop();
+        }
+        io.output.fill(1.0);
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The device is called without a pause from a thread that nothing stops, so a call is under way at nearly every stop, and
+/// goes on after it. The allocation guard watches each whole call.
+#[test]
+fn a_stream_is_opened_again_while_its_callback_runs() {
+    let sim = SimulatedCoreAudio::new(Drive::Manual);
+    let dev = sim.add(SimDevice::output("sim-1", "Simulated speakers", 2));
+    sim.set_default(Direction::Output, Some(dev));
+    let host = CoreAudioHost::simulated(&sim);
+    let (sink, events) = EventSink::channel(64);
+    let _watch = host.watch(sink).unwrap();
+    let calls = Arc::new(AtomicU64::new(0));
+    let mut request = output();
+    request.on_change = OnChange::recreate();
+    let process = Box::new(Busy(calls.clone()));
+    let stream = host.open(&request, process).unwrap();
+    let done = Arc::new(AtomicU64::new(0));
+    let (ends, called) = (done.clone(), sim.clone());
+    let device = thread::spawn(move || {
+        while ends.load(Ordering::Relaxed) == 0 {
+            if !called.cycle(dev) {
+                thread::yield_now();
+            }
+        }
+    });
+    for n in 1..=40 {
+        let rate = if n % 2 == 0 { 48_000 } else { 44_100 };
+        sim.edit(dev, |d| d.rate = rate);
+        let new = |e| matches!(e, Event::Regranted { granted, .. } if granted.generation == n);
+        let wait_for = Duration::from_secs(10);
+        while !new(events.recv_timeout(wait_for).expect("a new grant")) {
+            assert!(!stream.is_stopped(), "ended at the {n}th change");
+        }
+        let at = calls.load(Ordering::Relaxed);
+        wait("calls on the new grant", || {
+            calls.load(Ordering::Relaxed) > at
+        });
+    }
+    let read = stream.counters().read();
+    assert_eq!((read.regrants, read.panics), (40, 0));
+    stream.close();
+    done.store(1, Ordering::Relaxed);
+    device.join().unwrap();
+    assert_eq!(sim.io_procs(dev), 0);
+}
+
+/// Asks the host something in `prepare`.
+struct Asks(Arc<CoreAudioHost>, Arc<AtomicU64>);
+
+impl Process for Asks {
+    fn prepare(&mut self, _: &Granted) {
+        let default = DeviceChoice::Default;
+        assert!(self.0.current(&default, Direction::Output).is_ok());
+        self.1.fetch_add(1, Ordering::Relaxed);
+    }
+    fn process(&mut self, io: &mut Io<'_>) {
+        io.output.fill(0.0);
+    }
+}
+
+#[test]
+fn an_app_may_ask_the_host_while_it_prepares() {
+    let fake = Fake::new();
+    let host = Arc::new(fake.host());
+    let prepared = Arc::new(AtomicU64::new(0));
+    let mut request = output();
+    request.on_change = OnChange::recreate();
+    let process = Box::new(Asks(host.clone(), prepared.clone()));
+    let stream = host.open(&request, process).unwrap();
+    fake.speakers(|d| d.rate = 44_100);
+    wait("the second prepare", || {
+        prepared.load(Ordering::Relaxed) == 2
+    });
+    stream.close();
+    assert!(fake.idle());
+}
+
+struct Refuses;
+
+impl Process for Refuses {
+    fn prepare(&mut self, _: &Granted) {
+        panic!("this app cannot be prepared");
+    }
+    fn process(&mut self, _: &mut Io<'_>) {}
+}
+
+#[test]
+fn an_open_whose_prepare_panics_leaves_nothing() {
+    let fake = Fake::new();
+    let host = fake.host();
+    let mut request = output();
+    (request.rate, request.configure) = (Want::Prefer(44_100), Configure::MayConfigure);
+    let open = std::panic::AssertUnwindSafe(|| host.open(&request, Box::new(Refuses)));
+    assert!(std::panic::catch_unwind(open).is_err());
+    assert!(fake.idle());
+    assert_eq!(fake.writes(), [44_100, 48_000], "the rate is put back");
+    host.open(&output(), numbered()).unwrap().close();
 }

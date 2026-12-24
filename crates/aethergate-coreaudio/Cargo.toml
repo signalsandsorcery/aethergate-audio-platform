@@ -22,3 +22,25 @@ runecraft-rt.workspace = true
 
 [dev-dependencies]
 runecraft-rt = { workspace = true, features = ["lab-death"] }
+
+# Mutants, each built with `RUSTFLAGS="--cfg <name>"`. One of this crate's tests must fail under each:
+# - mutant_coreaudio_held_starts: a held stream's new device is started before the app releases it; the contract's
+#   checks must fail for an input.
+# - mutant_coreaudio_reopen_unpauses: a paused stream plays on its new device; the paused test must fail.
+# - mutant_coreaudio_moves_at_once: a device that is no longer the default is not given time to go away; the late-
+#   unplug test must fail.
+# - mutant_coreaudio_default_not_awaited: a lost device's stream does not wait for the next default; the late-
+#   default test must fail.
+# - mutant_coreaudio_late_loss_untold: a device that goes away while its stream is being opened again is not
+#   reported; the loss-while-stopping test must fail.
+# - mutant_coreaudio_stuck_looks_alive: a device that does not come back from `stop` does not end its stream; the
+#   slow-stop test must fail.
+# - mutant_coreaudio_late_call_not_awaited: the runner is not waited for while a call has it; the reopen-under-way
+#   test must fail.
+# - mutant_coreaudio_resting_is_lost: an input at rest is taken for a lost one; the resting-input test must fail.
+# - mutant_coreaudio_slow_start_is_lost: a reopened input gets a second for its first call and not thirty; the
+#   slow-microphone test must fail.
+# - mutant_coreaudio_rate_war: a rate that another app changes is written again every time; the rate-war test must
+#   fail.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(mutant_coreaudio_held_starts)", "cfg(mutant_coreaudio_reopen_unpauses)", "cfg(mutant_coreaudio_moves_at_once)", "cfg(mutant_coreaudio_default_not_awaited)", "cfg(mutant_coreaudio_late_loss_untold)", "cfg(mutant_coreaudio_stuck_looks_alive)", "cfg(mutant_coreaudio_late_call_not_awaited)", "cfg(mutant_coreaudio_resting_is_lost)", "cfg(mutant_coreaudio_slow_start_is_lost)", "cfg(mutant_coreaudio_rate_war)"] }
