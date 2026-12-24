@@ -33,7 +33,7 @@ use runecraft_rt::clock;
 
 use crate::hal::{
     self, Cycle, Hal, HalError, Handler, Input, IoProcId, Latency, ListenerId, MicrophoneAccess,
-    Output, RawBuffer, Stamp, fourcc,
+    Notice, Output, RawBuffer, Stamp, fourcc,
 };
 use crate::host::CoreAudioHost;
 
@@ -200,7 +200,7 @@ pub enum SimFailure {
     SwitchOff,
     /// Writing the nominal sample rate.
     SetRate,
-    /// Registering the overload listener.
+    /// Registering a listener.
     AddListener,
 }
 
@@ -220,9 +220,9 @@ pub enum SimCall {
     Stop(SimId),
     /// An IO callback was removed.
     DestroyIoProc(SimId),
-    /// The overload listener was registered.
+    /// A listener was registered.
     Listen(SimId),
-    /// The overload listener was removed.
+    /// A listener was removed.
     Unlisten(SimId),
 }
 
@@ -260,7 +260,7 @@ struct World {
     once: Vec<SimFailure>,
     calls: Vec<SimCall>,
     procs: Vec<Proc>,
-    listeners: Vec<(u64, u32, Arc<AtomicU64>)>,
+    listeners: Vec<(u64, u32, Arc<AtomicU64>, Notice)>,
 }
 
 impl World {
@@ -280,6 +280,14 @@ impl World {
             .iter_mut()
             .find(|p| p.id == id.0)
             .ok_or(HalError::NoSuchProc)
+    }
+
+    fn notify(&self, dev: u32, notice: Notice, n: u64) {
+        for (_, on, count, of) in &self.listeners {
+            if *on == dev && *of == notice {
+                count.fetch_add(n, Ordering::Release);
+            }
+        }
     }
 
     fn fails(&mut self, f: SimFailure) -> bool {
@@ -390,16 +398,22 @@ impl SimulatedCoreAudio {
     }
 
     /// Change a device as another app, the user or the device itself would. A change to its stream layout switches
-    /// its new streams on, as CoreAudio does. Panics on an unknown id.
+    /// its new streams on, as CoreAudio does, and a change of its output source is told at once: a built-in output whose
+    /// `output_source` goes from `hdpn` to `ispk` had a headphone plug pulled out. Panics on an unknown id.
     pub fn edit<T>(&self, id: SimId, f: impl FnOnce(&mut SimDevice) -> T) -> T {
         let mut w = self.inner.world();
         let slot = w.slot_mut(id.0).expect("a device of this simulator");
         let before = (slot.dev.outputs.clone(), slot.dev.inputs.clone());
+        let source = slot.dev.output_source;
         let out = f(&mut slot.dev);
+        let switched = source != slot.dev.output_source;
         if before != (slot.dev.outputs.clone(), slot.dev.inputs.clone()) {
             for p in w.procs.iter_mut().filter(|p| p.dev == id.0) {
                 p.off = None;
             }
+        }
+        if switched {
+            w.notify(id.0, Notice::OutputSource, 1);
         }
         out
     }
@@ -436,14 +450,10 @@ impl SimulatedCoreAudio {
 
     /// The device reports `n` processor overloads.
     pub fn overload(&self, id: SimId, n: u64) {
-        for (_, dev, count) in &self.inner.world().listeners {
-            if *dev == id.0 {
-                count.fetch_add(n, Ordering::Relaxed);
-            }
-        }
+        self.inner.world().notify(id.0, Notice::Overload, n);
     }
 
-    /// An overload listener is registered on the device.
+    /// A listener is registered on the device.
     pub fn listening(&self, id: SimId) -> bool {
         self.inner.world().listeners.iter().any(|l| l.1 == id.0)
     }
@@ -900,9 +910,10 @@ impl Hal for SimHal {
         drop(gone);
         Ok(())
     }
-    fn add_overload_listener(
+    fn add_listener(
         &mut self,
         dev: hal::DeviceId,
+        notice: Notice,
         count: Arc<AtomicU64>,
     ) -> Result<ListenerId, HalError> {
         let mut w = self.0.world();
@@ -913,14 +924,10 @@ impl Hal for SimHal {
         w.calls.push(SimCall::Listen(SimId(dev)));
         let id = w.next_handle;
         w.next_handle += 1;
-        w.listeners.push((id, dev, count));
+        w.listeners.push((id, dev, count, notice));
         Ok(ListenerId(id))
     }
-    fn remove_overload_listener(
-        &mut self,
-        dev: hal::DeviceId,
-        id: ListenerId,
-    ) -> Result<(), HalError> {
+    fn remove_listener(&mut self, dev: hal::DeviceId, id: ListenerId) -> Result<(), HalError> {
         let mut w = self.0.world();
         w.calls.push(SimCall::Unlisten(SimId(dev)));
         let i = w

@@ -162,21 +162,26 @@ fn terminal(hal: &mut dyn Hal, dev: hal::DeviceId, dir: Direction) -> Terminal {
         (b"rmic", Terminal::Microphone),
         (b"tty_", Terminal::Unknown),
     ];
+    let code = hal.terminal_type(dev, dir).unwrap_or(0);
+    if let Some((_, t)) = BY_TYPE.iter().find(|(c, _)| fourcc(c) == code) {
+        return *t;
+    }
+    source(hal, dev, dir).unwrap_or(Terminal::Unknown)
+}
+
+/// What a device's data source is, if it has one that is known.
+pub(crate) fn source(hal: &mut dyn Hal, dev: hal::DeviceId, dir: Direction) -> Option<Terminal> {
     const BY_SOURCE: [(&[u8; 4], Terminal); 4] = [
         (b"ispk", Terminal::Speaker),
         (b"espk", Terminal::Speaker),
         (b"hdpn", Terminal::Headphones),
         (b"imic", Terminal::Microphone),
     ];
-    let code = hal.terminal_type(dev, dir).unwrap_or(0);
-    if let Some((_, t)) = BY_TYPE.iter().find(|(c, _)| fourcc(c) == code) {
-        return *t;
-    }
     let source = hal.data_source(dev, dir).ok().flatten();
     BY_SOURCE
         .iter()
         .find(|(c, _)| Some(fourcc(c)) == source)
-        .map_or(Terminal::Unknown, |(_, t)| *t)
+        .map(|(_, t)| *t)
 }
 
 fn transport(code: u32) -> Transport {

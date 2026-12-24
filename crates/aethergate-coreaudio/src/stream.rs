@@ -15,14 +15,15 @@ use std::time::{Duration, Instant};
 use aethergate::runner::{Reopen, Runner, RunnerControl, Standing, recreate_or_break};
 use aethergate::{
     AfterLoss, Change, Counters, DeviceChoice, DeviceId, Direction, Event, Granted, HostError,
-    Mode, OnChange, OpenError, OpenRequest, Process, RoleReport, SampleFormat, Stream, below_floor,
+    Mode, OnChange, OpenError, OpenRequest, Process, RoleReport, SampleFormat, Stream, Terminal,
+    below_floor,
 };
 
-use crate::callback::Callback;
-use crate::hal::{self, Hal, HalError, IoProcId, ListenerId, MicrophoneAccess};
+use crate::callback::{Callback, SocketGate};
+use crate::hal::{self, Hal, HalError, IoProcId, ListenerId, MicrophoneAccess, Notice};
 use crate::host::{
     Plan, Shared, Ticker, channels, choose, host_error, joined, latency_report, lock, open_error,
-    unsupported,
+    source, unsupported,
 };
 
 /// How often an open stream's device is checked.
@@ -76,17 +77,12 @@ pub(crate) fn open(
         return Err(open_error(e));
     }
 
-    let recreates = match req.on_change {
-        OnChange::Recreate { after_lost_default } => Some(after_lost_default),
-        _ => None,
-    };
-    let follows = recreates.is_some() && req.device == DeviceChoice::Default;
     let closing = Arc::new(AtomicBool::new(false));
     let device = Arc::new(Mutex::new(Device {
         shared: shared.clone(),
         direction: req.direction,
-        follows,
-        holds: follows && recreates == Some(AfterLoss::Hold),
+        follows: after_loss(req).is_some(),
+        holds: after_loss(req) == Some(AfterLoss::Hold),
         control: control.clone(),
         counters: counters.clone(),
         stopped: stopped.clone(),
@@ -134,6 +130,16 @@ pub(crate) fn open(
     .pausing(move |paused| lock(&pausing).pause(paused)))
 }
 
+/// What a stream that follows the default does after its device was lost. `None` for one that does not follow it.
+fn after_loss(req: &OpenRequest) -> Option<AfterLoss> {
+    match req.on_change {
+        OnChange::Recreate { after_lost_default } if req.device == DeviceChoice::Default => {
+            Some(after_lost_default)
+        }
+        _ => None,
+    }
+}
+
 /// Opens the device `req` means, without a runner and without starting it.
 fn connect(
     shared: &Shared,
@@ -165,7 +171,8 @@ fn connect(
                 text: e.to_string(),
             })?;
     }
-    match register(hal, dev, &plan, overloads) {
+    let holds = after_loss(req) == Some(AfterLoss::Hold);
+    match register(hal, dev, &plan, overloads, holds) {
         Ok((mut on, granted)) => {
             on.rate_before = plan.set_rate.map(|_| before);
             lock(&shared.mine).push(dev);
@@ -201,6 +208,7 @@ fn register(
     dev: hal::DeviceId,
     plan: &Plan,
     overloads: &Arc<AtomicU64>,
+    holds: bool,
 ) -> Result<(Open, Granted), OpenError> {
     if !runs_at(hal, dev, plan.rate) {
         return Err(unsupported(format!(
@@ -234,7 +242,9 @@ fn register(
     // A device's IOProcs, input and output, run in its one IO cycle on its one IO thread.
     granted.shared_cycle = Some(true);
 
+    let gate = (holds && plan.direction == Direction::Output).then(Arc::<SocketGate>::default);
     let callback = Arc::new(Callback::new(
+        gate.clone(),
         plan.rate,
         plan.direction,
         plan.channels.into(),
@@ -242,22 +252,34 @@ fn register(
     ));
     // Each failure below undoes the steps before it.
     let listener = hal
-        .add_overload_listener(dev, overloads.clone())
+        .add_listener(dev, Notice::Overload, overloads.clone())
         .map_err(open_error)?;
     let id = match hal.create_io_proc(dev, callback.clone()) {
         Ok(id) => id,
         Err(e) => {
-            let _ = hal.remove_overload_listener(dev, listener);
+            let _ = hal.remove_listener(dev, listener);
             return Err(open_error(e));
         }
     };
     let (unused, off) = hal::use_only(hal, dev, id, plan.direction);
+    // Without the notices, as on a device that has no data source, the regular look still reads it.
+    let socket = gate.map(|gate| {
+        let listener = hal.add_listener(dev, Notice::OutputSource, gate.notices.clone());
+        let mut socket = Socket {
+            gate,
+            listener: listener.ok(),
+            at: None,
+        };
+        socket.pulled_out(hal, dev);
+        socket
+    });
     let inputs_on = !off && plan.direction == Direction::Output;
     granted.fallback = joined([plan.fallback.clone(), inputs_on.then(|| INPUTS_ON.into())]);
     let on = Open {
         dev,
         id,
         listener,
+        socket,
         callback,
         uid: plan.uid.clone(),
         direction: plan.direction,
@@ -276,11 +298,40 @@ fn register(
     Ok((on, granted))
 }
 
+/// The headphone socket of a device that has its speaker behind it: what the device plays from.
+struct Socket {
+    gate: Arc<SocketGate>,
+    listener: Option<ListenerId>,
+    /// What was read last.
+    at: Option<Terminal>,
+}
+
+impl Socket {
+    /// Reads what the device plays from. True if that was headphones, and is a speaker now.
+    fn pulled_out(&mut self, hal: &mut dyn Hal, dev: hal::DeviceId) -> bool {
+        // Counted before the reading: a change after it is another notice, and closes the gate again.
+        let notices = self.gate.notices.load(Ordering::Acquire);
+        let now = source(hal, dev, Direction::Output).or(self.at);
+        let before = std::mem::replace(&mut self.at, now);
+        // `--cfg mutant_coreaudio_socket_unseen` sees nothing: the pulled-plug test fails.
+        if (before, now) == (Some(Terminal::Headphones), Some(Terminal::Speaker))
+            && !cfg!(mutant_coreaudio_socket_unseen)
+        {
+            // The gate stays as it is: the stream leaves this callback now.
+            return true;
+        }
+        self.gate.looked(notices, now == Some(Terminal::Headphones));
+        false
+    }
+}
+
 /// A device this stream is registered with, and what it was when it was opened.
 struct Open {
     dev: hal::DeviceId,
     id: IoProcId,
     listener: ListenerId,
+    /// For an output that is to be held after a loss.
+    socket: Option<Socket>,
     callback: Arc<Callback>,
     uid: DeviceId,
     direction: Direction,
@@ -317,7 +368,10 @@ impl Open {
     fn close(&self, hal: &mut dyn Hal, shared: &Shared) {
         let _ = hal.stop(self.dev, self.id);
         let _ = hal.destroy_io_proc(self.dev, self.id);
-        let _ = hal.remove_overload_listener(self.dev, self.listener);
+        let _ = hal.remove_listener(self.dev, self.listener);
+        if let Some(listener) = self.socket.as_ref().and_then(|s| s.listener) {
+            let _ = hal.remove_listener(self.dev, listener);
+        }
         let mut mine = lock(&shared.mine);
         if let Some(at) = mine.iter().position(|d| *d == self.dev) {
             mine.swap_remove(at);
@@ -506,9 +560,12 @@ impl Device {
             return None;
         }
         self.since = None;
+        let dev = on.dev;
+        let pulled_out = on.socket.as_mut().is_some_and(|s| s.pulled_out(hal, dev));
         let lost = || Some(Event::Lost(on.uid.clone()));
         let event = match change {
             Err(Gone) => lost(),
+            Ok(_) if pulled_out => lost(),
             Ok(_) if self.follows && default.is_some_and(|d| d != on.dev) => {
                 Some(Event::DefaultChanged {
                     direction: self.direction,

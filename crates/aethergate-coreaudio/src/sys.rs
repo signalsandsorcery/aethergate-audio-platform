@@ -18,7 +18,7 @@ use aethergate::Direction;
 
 use crate::hal::{
     Cycle, DeviceId, Hal, HalError, Handler, Input, IoProcId, Latency, ListenerId,
-    MicrophoneAccess, Output, RawBuffer, Stamp, fourcc,
+    MicrophoneAccess, Notice, Output, RawBuffer, Stamp, fourcc,
 };
 
 const SYSTEM_OBJECT: u32 = 1;
@@ -224,7 +224,7 @@ struct Registered {
 /// The HAL of this Mac.
 pub(crate) struct CoreAudio {
     procs: Vec<Registered>,
-    listeners: Vec<(ListenerId, DeviceId, Box<Arc<AtomicU64>>)>,
+    listeners: Vec<(ListenerId, DeviceId, Box<Arc<AtomicU64>>, Notice)>,
     next: u64,
 }
 
@@ -516,17 +516,23 @@ fn scope(dir: Direction) -> u32 {
     }
 }
 
-/// The one property the overload listener is registered for, and removed with.
-const OVERLOAD_ADDRESS: Address = Address {
-    selector: DEV_PROCESSOR_OVERLOAD,
-    scope: SCOPE_GLOBAL,
-    element: ELEMENT_MAIN,
-};
+/// The one property a listener is registered for, and removed with.
+fn notice_address(notice: Notice) -> Address {
+    let (selector, scope) = match notice {
+        Notice::Overload => (DEV_PROCESSOR_OVERLOAD, SCOPE_GLOBAL),
+        Notice::OutputSource => (DEV_DATA_SOURCE, SCOPE_OUTPUT),
+    };
+    Address {
+        selector,
+        scope,
+        element: ELEMENT_MAIN,
+    }
+}
 
 /// The client data the HAL holds for a boxed counter: the box's heap address,
 /// which stays the same when the box itself is moved.
 #[allow(clippy::borrowed_box)]
-fn overload_client(counter: &Box<Arc<AtomicU64>>) -> *mut c_void {
+fn counter_client(counter: &Box<Arc<AtomicU64>>) -> *mut c_void {
     let target: *const Arc<AtomicU64> = &**counter;
     target.cast_mut().cast()
 }
@@ -537,8 +543,8 @@ fn overload_client(counter: &Box<Arc<AtomicU64>>) -> *mut c_void {
 ///
 /// # Safety
 /// If non-null, `addrs` must point to `n` addresses, and `client` must be the
-/// pointer from `overload_client` for a counter that is still alive.
-unsafe extern "C" fn overload_listener(
+/// pointer from `counter_client` for a counter that is still alive.
+unsafe extern "C" fn notice_listener(
     _obj: u32,
     n: u32,
     addrs: *const Address,
@@ -554,12 +560,12 @@ unsafe extern "C" fn overload_listener(
             &*client.cast_const().cast::<Arc<AtomicU64>>(),
         )
     };
-    // Scope and element are deliberately not compared.
-    let overloads = changed
+    // Scope and element are deliberately not compared. A counter is registered for one property only.
+    let notices = changed
         .iter()
-        .filter(|a| a.selector == DEV_PROCESSOR_OVERLOAD)
+        .filter(|a| [DEV_PROCESSOR_OVERLOAD, DEV_DATA_SOURCE].contains(&a.selector))
         .count();
-    counter.fetch_add(overloads as u64, Ordering::Relaxed);
+    counter.fetch_add(notices as u64, Ordering::Relaxed);
     0
 }
 
@@ -834,9 +840,10 @@ impl Hal for CoreAudio {
         Ok(())
     }
 
-    fn add_overload_listener(
+    fn add_listener(
         &mut self,
         dev: DeviceId,
+        notice: Notice,
         count: Arc<AtomicU64>,
     ) -> Result<ListenerId, HalError> {
         let counter = Box::new(count);
@@ -845,33 +852,33 @@ impl Hal for CoreAudio {
         let status = unsafe {
             (api()?.add_listener)(
                 dev,
-                &OVERLOAD_ADDRESS,
-                overload_listener,
-                overload_client(&counter),
+                &notice_address(notice),
+                notice_listener,
+                counter_client(&counter),
             )
         };
         // On an error nothing is registered, so the HAL holds no pointer to the box dropped here.
         check("AudioObjectAddPropertyListener", status)?;
         let raw = self.next;
         self.next += 1;
-        self.listeners.push((ListenerId(raw), dev, counter));
+        self.listeners.push((ListenerId(raw), dev, counter, notice));
         Ok(ListenerId(raw))
     }
 
-    fn remove_overload_listener(&mut self, dev: DeviceId, id: ListenerId) -> Result<(), HalError> {
+    fn remove_listener(&mut self, dev: DeviceId, id: ListenerId) -> Result<(), HalError> {
         let at = self
             .listeners
             .iter()
-            .position(|(held, on, _)| held.0 == id.0 && *on == dev)
+            .position(|(held, on, ..)| held.0 == id.0 && *on == dev)
             .ok_or(HalError::NoSuchListener)?;
 
         // SAFETY: the same device, address, callback and client as at registration.
         let status = unsafe {
             (api()?.remove_listener)(
                 dev,
-                &OVERLOAD_ADDRESS,
-                overload_listener,
-                overload_client(&self.listeners[at].2),
+                &notice_address(self.listeners[at].3),
+                notice_listener,
+                counter_client(&self.listeners[at].2),
             )
         };
         // On an error the HAL may still call the listener: the entry and its counter are kept.
