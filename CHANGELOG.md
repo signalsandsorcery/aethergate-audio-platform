@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `aethergate-web`: a ready AudioWorklet for an engine compiled to WebAssembly (`js/engine-worklet.js`), and the page's side
+  of it (`js/engine.js`): `openEngine`, and `heard()` for the step that is at the loudspeaker now. `StepAnnouncer` finds the
+  frame each step begins on. `ENGINE_WORKLET_JS` and `ENGINE_JS` are the scripts as text. Example `metronome`.
 - `IoTime::device_ns`: when a call's first frame is played or was captured, on the host's clock, where the device or its
   driver says. `aethergate-cpal` hands over the driver's queue, which it dropped before; `aethergate-coreaudio` and
   `aethergate-wasapi` the device's own time. `None` elsewhere. `host_ns` and `Granted::capture_time` are unchanged.

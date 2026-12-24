@@ -4,6 +4,9 @@
 //! fixed-size blocks (128 frames per render quantum). There are no OS threads, no `Instant`, and (under
 //! `panic = "abort"`) no unwind catching. `WebRunner` adapts any `aethergate::Process` into a pre-allocated
 //! planar/interleaved WASM buffer bridge that `worklet.js` can call with zero allocations per block.
+//!
+//! For an engine that runs in the worklet itself there is a ready worklet and its page side: [`ENGINE_WORKLET_JS`] and
+//! [`ENGINE_JS`], with [`StepAnnouncer`] for showing what is heard. The example `metronome` uses all three.
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 #![deny(clippy::print_stderr, clippy::print_stdout)]
@@ -13,6 +16,18 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use aethergate::runner::{Runner, RunnerControl};
 use aethergate::{DeviceId, Direction, Granted, IoTime, Process, SampleFormat};
+
+mod steps;
+
+pub use steps::StepAnnouncer;
+
+/// `js/engine-worklet.js`: runs an engine compiled to WebAssembly in an `AudioWorkletProcessor`. The text of an ES
+/// module, for a build that puts it into its page: your own worklet can follow it in the same module.
+pub const ENGINE_WORKLET_JS: &str = include_str!("../js/engine-worklet.js");
+
+/// `js/engine.js`: opens that worklet from the page, and says which step is heard now. The text of an ES
+/// module; in a `<script type="module">` of its own it leaves `aethergate.engine` for the scripts after it.
+pub const ENGINE_JS: &str = include_str!("../js/engine.js");
 
 /// Transport mode used between the main/worker thread and the `AudioWorklet`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
