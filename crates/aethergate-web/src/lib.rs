@@ -55,6 +55,11 @@ pub struct WebRunner {
     period_frames: Option<u32>,
     interleaved_out: Vec<f32>,
     planar_out: Vec<f32>,
+    /// Empty in a runner that records nothing.
+    interleaved_in: Vec<f32>,
+    planar_in: Vec<f32>,
+    /// Frames of input that the page has written for the quantum that comes next.
+    input_frames: usize,
 }
 
 impl WebRunner {
@@ -90,6 +95,52 @@ impl WebRunner {
             period_frames: None,
             interleaved_out: vec![0.0; buf_len],
             planar_out: vec![0.0; buf_len],
+            interleaved_in: Vec::new(),
+            planar_in: Vec::new(),
+            input_frames: 0,
+        }
+    }
+
+    /// [`WebRunner::new`], with room for an input of the same channels: what a microphone brings.
+    ///
+    /// A browser gives a worklet what comes in and asks for what goes out in the same call, so one runner has both,
+    /// on one clock. Before each quantum the worklet writes the frames that came in through
+    /// [`WebRunner::planar_in_channel_mut`] and says how many with [`WebRunner::input_ready`]. The process then finds
+    /// them in `Io::input`, interleaved. A quantum without that call has an empty input, as before a microphone is
+    /// connected: silence that nobody recorded is never handed on as an input.
+    ///
+    /// The page asks the person for the microphone, not this crate.
+    pub fn with_input(
+        process: Box<dyn Process>,
+        sample_rate: u32,
+        channels: u16,
+        max_frames: u32,
+    ) -> Self {
+        let mut runner = Self::new(process, sample_rate, channels, max_frames);
+        let room = runner.channels * runner.max_frames;
+        runner.interleaved_in = vec![0.0; room];
+        runner.planar_in = vec![0.0; room];
+        runner
+    }
+
+    /// Where the worklet writes channel `ch` of what came in (`len == max_frames`). `None` in a runner made without
+    /// an input, and for a channel it does not have.
+    pub fn planar_in_channel_mut(&mut self, ch: usize) -> Option<&mut [f32]> {
+        if ch >= self.channels || self.planar_in.is_empty() {
+            return None;
+        }
+        let start = ch * self.max_frames;
+        Some(&mut self.planar_in[start..start + self.max_frames])
+    }
+
+    /// The quantum that comes next has `frames` frames of input, written through
+    /// [`WebRunner::planar_in_channel_mut`]. It counts for that one quantum, and more frames than the quantum has
+    /// are cut to it. In a runner made without an input it does nothing.
+    ///
+    /// Allocates nothing and takes no lock.
+    pub fn input_ready(&mut self, frames: usize) {
+        if !self.planar_in.is_empty() {
+            self.input_frames = frames;
         }
     }
 
@@ -179,11 +230,20 @@ impl WebRunner {
         }
         let samples = n * self.channels;
         let time = IoTime::new(self.rendered_frames, now_ns, 0);
+        // What the page wrote for this quantum, and for no other. Never more than the quantum, which is never more
+        // than the room.
+        let heard = std::mem::take(&mut self.input_frames).min(n);
+        for f in 0..heard {
+            for c in 0..self.channels {
+                self.interleaved_in[f * self.channels + c] =
+                    self.planar_in[c * self.max_frames + f];
+            }
+        }
         self.runner.run(
             n,
             &mut self.interleaved_out[..samples],
-            // An output stream records nothing. Silence here would count as a silent input.
-            &[],
+            // Without it the process records nothing. Silence here would count as a silent input.
+            &self.interleaved_in[..heard * self.channels],
             time,
         );
         for f in 0..n {
@@ -370,6 +430,92 @@ mod tests {
             assert_eq!(runner.render_quantum(128), 128);
         }
         assert_eq!(longest.load(Ordering::Relaxed), 0);
+        assert_eq!(runner.counters().read().input_silent_frames, 0);
+    }
+
+    /// Plays what it hears, left and right changed over, and keeps how long each input was.
+    struct Through(Arc<AtomicUsize>);
+    impl Process for Through {
+        fn prepare(&mut self, _granted: &Granted) {}
+        fn process(&mut self, io: &mut Io<'_>) {
+            self.0.store(io.input.len(), Ordering::Relaxed);
+            io.output.fill(0.0);
+            for (out, heard) in io.output.chunks_mut(2).zip(io.input.chunks(2)) {
+                (out[0], out[1]) = (heard[1], heard[0]);
+            }
+        }
+    }
+
+    #[test]
+    fn what_comes_in_is_what_the_process_gets_for_one_quantum() {
+        let length = Arc::new(AtomicUsize::new(0));
+        let mut runner = WebRunner::with_input(Box::new(Through(length.clone())), 48_000, 2, 128);
+        // Before the page has written anything there is no input, and none is counted as silent.
+        assert_eq!(runner.render_quantum(128), 128);
+        assert_eq!(length.load(Ordering::Relaxed), 0);
+        assert_eq!(runner.counters().read().input_silent_frames, 0);
+
+        let wave = |channel: usize, frame: usize| (channel * 1_000 + frame) as f32 / 4_096.0 - 0.1;
+        for frames in [128, 64, 128] {
+            for channel in 0..2 {
+                let room = runner.planar_in_channel_mut(channel).unwrap();
+                assert_eq!(room.len(), 128);
+                for (frame, sample) in room.iter_mut().enumerate() {
+                    *sample = wave(channel, frame);
+                }
+            }
+            runner.input_ready(frames);
+            assert_eq!(runner.render_quantum(128), 128);
+            assert_eq!(length.load(Ordering::Relaxed), frames * 2);
+            for channel in 0..2 {
+                let out = runner.planar_out_channel(channel, 128).unwrap();
+                for (frame, sample) in out.iter().enumerate() {
+                    let heard = if frame < frames {
+                        wave(1 - channel, frame)
+                    } else {
+                        0.0
+                    };
+                    assert_eq!(
+                        sample.to_bits(),
+                        heard.to_bits(),
+                        "channel {channel}, frame {frame}"
+                    );
+                }
+            }
+            // It counted for that quantum only.
+            assert_eq!(runner.render_quantum(128), 128);
+            assert_eq!(length.load(Ordering::Relaxed), 0);
+        }
+        assert!(runner.planar_in_channel_mut(2).is_none());
+    }
+
+    #[test]
+    fn more_input_than_there_is_room_for_is_cut() {
+        let length = Arc::new(AtomicUsize::new(0));
+        let mut runner = WebRunner::with_input(Box::new(Through(length.clone())), 48_000, 2, 128);
+        for channel in 0..2 {
+            runner.planar_in_channel_mut(channel).unwrap().fill(0.5);
+        }
+        // More frames than the room holds: the room is all there is.
+        runner.input_ready(10_000);
+        assert_eq!(runner.render_quantum(128), 128);
+        assert_eq!(length.load(Ordering::Relaxed), 128 * 2);
+        // More than the quantum has: the quantum's frames.
+        runner.input_ready(128);
+        assert_eq!(runner.render_quantum(64), 64);
+        assert_eq!(length.load(Ordering::Relaxed), 64 * 2);
+        let out = runner.planar_out_channel(0, 64).unwrap();
+        assert!(out.iter().all(|s| *s == 0.5));
+    }
+
+    #[test]
+    fn a_runner_made_without_an_input_has_none() {
+        let length = Arc::new(AtomicUsize::new(0));
+        let mut runner = WebRunner::new(Box::new(Through(length.clone())), 48_000, 2, 128);
+        assert!(runner.planar_in_channel_mut(0).is_none());
+        runner.input_ready(128);
+        assert_eq!(runner.render_quantum(128), 128);
+        assert_eq!(length.load(Ordering::Relaxed), 0);
         assert_eq!(runner.counters().read().input_silent_frames, 0);
     }
 
