@@ -8,8 +8,8 @@ Aethergate is the component that connects an engine to real audio hardware (and 
 [Signals & Sorcery](https://signalsandsorcery.com/), a platform for creating and playing interactive music, and one of the open-source audio
 components its apps are built from. It works on its own in your application.
 
-**Status: early code.** The portable device interface, the simulated devices, output on macOS, Linux and Windows, and input on
-macOS, Windows and Linux are here; input on Linux has not been tried on a real microphone. Version 0.2.0 of the crates is on crates.io, and names may still change.
+**Status: [Ready to use](https://signalsandsorcery.com/components/#what-the-status-means).** Tested automatically on macOS, Windows and Linux; the desktop versions of more than 20 of our [example apps](https://signalsandsorcery.com/examples/) play through it. The portable device interface, the simulated devices, output on macOS, Linux and Windows, and input on
+macOS, Windows and Linux are here; input on Linux has not been tried on a real microphone. Version 0.2.0 of the crates is on crates.io; while the version is 0.x a new one can rename things, and the changelog says what changed.
 
 **Documentation:** [signalsandsorcery.com/components/aethergate-audio-platform](https://signalsandsorcery.com/components/aethergate-audio-platform/) · [all components](https://signalsandsorcery.com/components/) · [for agents](https://signalsandsorcery.com/#for-agents) · [llms.txt](https://signalsandsorcery.com/llms.txt)
 
@@ -246,18 +246,18 @@ replaced by another crate or by your own code.
 | [Summoner](https://signalsandsorcery.com/components/summoner-plugin-host/) | [summoner-plugin-host](https://github.com/signalsandsorcery/summoner-plugin-host) | Out-of-process VST3 and Audio Unit plugin hosting with crash isolation |
 | [Aethergate](https://signalsandsorcery.com/components/aethergate-audio-platform/) | [aethergate-audio-platform](https://github.com/signalsandsorcery/aethergate-audio-platform) | Audio devices: CoreAudio, cpal, WASAPI and simulated devices |
 | [Leyline](https://signalsandsorcery.com/components/leyline-audio-graph/) | [leyline-audio-graph](https://github.com/signalsandsorcery/leyline-audio-graph) | A realtime audio graph with delay compensation and frame-timed events |
-| [Cantrips](https://signalsandsorcery.com/components/cantrips-audio-dsp/) | [cantrips-audio-dsp](https://github.com/signalsandsorcery/cantrips-audio-dsp) | Mixer DSP: sampler, gain, pan, meters, compressor, limiter |
-| [Scriptorium](https://signalsandsorcery.com/components/scriptorium-audio-media/) | [scriptorium-audio-media](https://github.com/signalsandsorcery/scriptorium-audio-media) | Decode and encode, a sample store, streaming voices, crash-safe recording |
+| [Cantrips](https://signalsandsorcery.com/components/cantrips-audio-dsp/) | [cantrips-audio-dsp](https://github.com/signalsandsorcery/cantrips-audio-dsp) | Effects, a sampler, time-stretch, meters and a synth kit, on plain audio buffers |
+| [Scriptorium](https://signalsandsorcery.com/components/scriptorium-audio-media/) | [scriptorium-audio-media](https://github.com/signalsandsorcery/scriptorium-audio-media) | WAV, AIFF, FLAC and MIDI files, crash-safe recording, streaming from disk and a sample store |
 | [Tapestry](https://signalsandsorcery.com/components/tapestry-session-model/) | [tapestry-session-model](https://github.com/signalsandsorcery/tapestry-session-model) | A crash-safe project store (tracks, clips, scenes and undo planned) |
 | [Procession](https://signalsandsorcery.com/components/procession-timeline-engine/) | [procession-timeline-engine](https://github.com/signalsandsorcery/procession-timeline-engine) | What plays in each block: regions, notes, automation, launches |
 | [Grimoire](https://signalsandsorcery.com/components/grimoire-daw-engine/) | [grimoire-daw-engine](https://github.com/signalsandsorcery/grimoire-daw-engine) | The assembled engine and its headless JSON-RPC protocol |
-| [Familiar](https://signalsandsorcery.com/components/familiar-plugin-sdk/) | [familiar-plugin-sdk](https://github.com/signalsandsorcery/familiar-plugin-sdk) | Early extension SDK: a processor ABI and panel permission checks (panel API planned) |
-| [Glyphwork](https://signalsandsorcery.com/components/glyphwork-audio-ui/) | [glyphwork-audio-ui](https://github.com/signalsandsorcery/glyphwork-audio-ui) | Audio UI helpers in TypeScript (widgets planned) |
+| [Familiar](https://signalsandsorcery.com/components/familiar-plugin-sdk/) | [familiar-plugin-sdk](https://github.com/signalsandsorcery/familiar-plugin-sdk) | Extension SDK: processors, instruments and panel permission checks (next: a panel API) |
+| [Glyphwork](https://signalsandsorcery.com/components/glyphwork-audio-ui/) | [glyphwork-audio-ui](https://github.com/signalsandsorcery/glyphwork-audio-ui) | Audio widgets for web pages: knobs, faders, meters, piano keys, a piano roll, waveforms |
 
 The interactive side has its own repositories.
 [Wayfinder](https://github.com/signalsandsorcery/wayfinder-interactive-music) chooses and times the change from one
-part of a song to the next, [Minstrel](https://github.com/signalsandsorcery/minstrel-audio-player) is the player
-prototype, and the [`.sasplay` contract](https://github.com/signalsandsorcery/runepact-contract) defines the file
+part of a song to the next, [Minstrel](https://github.com/signalsandsorcery/minstrel-audio-player) is the player,
+a developer preview, and the [`.sasplay` contract](https://github.com/signalsandsorcery/runepact-contract) defines the file
 between them.
 
 Dependencies point down, never up. A component may depend on components in the rows below it, never on one above
