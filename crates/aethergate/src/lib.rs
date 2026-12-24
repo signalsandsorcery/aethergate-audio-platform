@@ -10,6 +10,8 @@
 //!   panic poisoning, stop on a broken grant, `late`).
 //! - [`FakeHost`] and [`Offline`]: headless devices for tests and renders on every OS.
 //! - [`contract`]: the checks every backend's tests run against its own host.
+//! - [`align`]: for an app that records over what it plays, the input frame that was captured as an output frame was
+//!   heard, and the input laid down with silence where frames are missing.
 //!
 //! - [`Event::Interrupted`] / [`Event::Resumed`]: the OS pausing a stream without breaking its grant (a phone call,
 //!   another session, a suspend), modelled before the surface freezes.
@@ -24,6 +26,7 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 #![forbid(unsafe_code)]
 
+pub mod align;
 pub mod contract;
 mod error;
 mod fake;

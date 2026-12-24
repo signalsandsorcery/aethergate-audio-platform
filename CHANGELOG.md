@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `aethergate::align`, for an app that records over what it plays. `align` finds the input frame that was captured as an
+  output frame was heard, from the calls of both streams on one clock and the latencies of their grants; it says how
+  many calls it used and how far they were spread. `Laid` lays the input down by its device frames, with silence of the
+  same length where frames are missing, each gap counted and listed with its cause, in room that is made once. Plain
+  arithmetic: no device and no thread. It does not use `IoTime::device_ns` yet, and it does not correct two clocks that
+  drift apart during a long recording.
 - Fixed: `aethergate-web` gave the process of an output stream an `Io::input` full of zeros. It is empty now, as the type says,
   and `Counters::input_silent_frames` no longer rises in an app that records nothing.
 - `aethergate-web`: calls that come late are counted in a browser. `WebRunner::render_quantum_at` takes the time of the call,
