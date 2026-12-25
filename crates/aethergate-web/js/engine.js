@@ -22,26 +22,31 @@ export class HeardClock {
     this.readings = [];
   }
 
-  /** The context's frame at the loudspeaker now. Call it once for each picture. */
+  /** The context's frame at the loudspeaker now, or -1 as long as nothing is heard. Call it once for each picture. */
   frame() {
     const now = this.now();
     this.readings = this.readings.filter(({ at }) => now - at < WINDOW_MS);
-    this.readings.push({ at: now, ahead: this.reading(now) });
+    const reading = this.reading(now);
+    if (reading !== undefined) this.readings.push({ at: now, ahead: reading });
+    if (!this.readings.length) return -1;
     // Single readings jump by some milliseconds when the computer is busy. The one that runs latest is used: a light may
     // then be a few milliseconds behind, but not ahead.
     const ahead = Math.min(...this.readings.map((reading) => reading.ahead));
     return (ahead + now / 1000) * this.context.sampleRate;
   }
 
-  // The context's time at the loudspeaker less the page's clock, in seconds.
+  // The context's time at the loudspeaker less the page's clock, in seconds. Undefined as long as nothing is heard.
   reading(now) {
     const { context } = this;
-    const { contextTime = 0, performanceTime = 0 } = context.getOutputTimestamp?.() ?? {};
+    const said = context.getOutputTimestamp?.();
+    const known = said?.contextTime > 0 && said.performanceTime > 0;
+    // A context that has just started says 0 until the first sound is out, and says 0 for the loudspeaker's delay as well:
+    // a light that believed it would run early by all of that delay. A browser that still says 0 after three seconds has no
+    // better answer to give.
+    if (said && !known && context.currentTime < 3) return undefined;
     const reckoned = context.currentTime - (context.outputLatency || context.baseLatency || 0) - now / 1000;
-    // A context that has just started says 0 for a moment, long before anything is heard. And not every browser takes the
-    // loudspeaker's delay into this answer, so the later of the two is used.
-    if (!(contextTime > 0 && performanceTime > 0)) return reckoned;
-    return Math.min(contextTime - performanceTime / 1000, reckoned);
+    // Not every browser takes the loudspeaker's delay into its answer, so the later of the two is used.
+    return known ? Math.min(said.contextTime - said.performanceTime / 1000, reckoned) : reckoned;
   }
 }
 

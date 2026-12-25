@@ -146,6 +146,28 @@ test("the clock follows the loudspeaker and not the context", () => {
   assert.equal(Math.round(clock.frame()), 48000 * 1.616);
 });
 
+test("nothing is heard before the browser knows its loudspeaker, unless it never does", () => {
+  let now = 1000;
+  // As a browser shows it for the first pictures: the context counts, and all the rest is still 0.
+  let said = { contextTime: 0, performanceTime: 0 };
+  const context = { sampleRate: 48000, currentTime: 0.05, outputLatency: 0, baseLatency: 0, getOutputTimestamp: () => said };
+  const engine = new Engine(node(), new HeardClock(context, () => now));
+  engine.node.port.onmessage({ data: { type: "step", step: 0, frame: 0 } });
+  assert.equal(engine.clock.frame(), -1);
+  assert.equal(engine.heard(), undefined);
+  // The first sound comes out of a wireless headphone, a quarter of a second after it was made.
+  now += 250;
+  context.currentTime = 0.3;
+  context.outputLatency = 0.25;
+  said = { contextTime: 0.05, performanceTime: now };
+  assert.equal(Math.round(engine.clock.frame()), 48000 * 0.05);
+  assert.equal(engine.heard().step, 0);
+  // A browser that goes on saying 0 is reckoned with after three seconds.
+  said = { contextTime: 0, performanceTime: 0 };
+  context.currentTime = 4;
+  assert.equal(Math.round(new HeardClock(context, () => now).frame()), 48000 * 3.75);
+});
+
 test("a step is heard when the clock reaches it, the last one if several passed", () => {
   const clock = { at: 0, frame() { return this.at; } };
   const seen = [];
