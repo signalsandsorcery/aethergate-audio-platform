@@ -14,7 +14,8 @@ const WRITE = 0; // frames written, wrapping u32
 const READ = 1; // frames read, wrapping u32
 const STATE = 2; // RING_OPEN or RING_CLOSED
 const UNDERRUNS = 3; // quanta the reader found short
-const HEADER_INTS = 4;
+const WAITERS = 4; // writers waiting in waitForSpace()
+const HEADER_INTS = 5;
 
 /** Bytes before the samples in an AudioRing buffer. */
 export const RING_HEADER_BYTES = HEADER_INTS * 4;
@@ -113,7 +114,9 @@ export class AudioRing {
       }
     }
     Atomics.store(this.header, READ, (r + frames) | 0);
-    Atomics.notify(this.header, READ);
+    if (Atomics.load(this.header, WAITERS) > 0) {
+      Atomics.notify(this.header, READ);
+    }
     return true;
   }
 
@@ -121,7 +124,9 @@ export class AudioRing {
   skip(frames) {
     const n = Math.min(frames, this.available());
     Atomics.store(this.header, READ, (Atomics.load(this.header, READ) + n) | 0);
-    Atomics.notify(this.header, READ);
+    if (Atomics.load(this.header, WAITERS) > 0) {
+      Atomics.notify(this.header, READ);
+    }
     return n;
   }
 
@@ -131,20 +136,27 @@ export class AudioRing {
    * pending waitAsync does not).
    */
   waitForSpace(timeoutMs) {
-    const seen = Atomics.load(this.header, READ);
-    let timer;
-    const timeout = new Promise((resolve) => {
-      timer = setTimeout(resolve, timeoutMs, "timed-out");
-    });
     if (typeof Atomics.waitAsync === "function") {
+      Atomics.add(this.header, WAITERS, 1);
+      const seen = Atomics.load(this.header, READ);
+      let timer;
+      const timeout = new Promise((resolve) => {
+        timer = setTimeout(resolve, timeoutMs, "timed-out");
+      });
       const res = Atomics.waitAsync(this.header, READ, seen, timeoutMs);
       if (!res.async) {
         clearTimeout(timer);
+        Atomics.sub(this.header, WAITERS, 1);
         return Promise.resolve(res.value);
       }
-      return Promise.race([res.value, timeout]).finally(() => clearTimeout(timer));
+      return Promise.race([res.value, timeout]).finally(() => {
+        clearTimeout(timer);
+        Atomics.sub(this.header, WAITERS, 1);
+      });
     }
-    return timeout;
+    return new Promise((resolve) => {
+      setTimeout(resolve, timeoutMs, "timed-out");
+    });
   }
 }
 
