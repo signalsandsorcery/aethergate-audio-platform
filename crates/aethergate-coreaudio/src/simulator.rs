@@ -531,7 +531,13 @@ impl SimulatedCoreAudio {
 impl CoreAudioHost {
     /// A host over simulated devices, for tests only (the `simulator` feature): nothing calls CoreAudio.
     pub fn simulated(sim: &SimulatedCoreAudio) -> CoreAudioHost {
-        CoreAudioHost::over(Box::new(SimHal(sim.inner.clone())))
+        CoreAudioHost::over(sim.hal())
+    }
+}
+
+impl SimulatedCoreAudio {
+    pub(crate) fn hal(&self) -> Box<dyn Hal> {
+        Box::new(SimHal(self.inner.clone()))
     }
 }
 
