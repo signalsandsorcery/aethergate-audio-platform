@@ -150,28 +150,45 @@ fn connect(
     if req.mode == Mode::Exclusive {
         return Err(unsupported("exclusive access"));
     }
+    let (dev, plan, before, holds) = {
+        let mut hal = lock(&shared.hal);
+        let hal = &mut **hal;
+        // Before anything else: opening an input without the user's answer would make the system ask.
+        if req.direction == Direction::Input {
+            match hal.microphone_access().map_err(open_error)? {
+                MicrophoneAccess::Allowed => {}
+                MicrophoneAccess::NotAsked => return Err(OpenError::PermissionNeeded),
+                _ => return Err(OpenError::Denied),
+            }
+        }
+        let dev = choose(hal, &req.device, req.direction)?;
+        let plan = Plan::read(hal, dev, req, wrote)?;
+        let before = hal.nominal_sample_rate(dev).map_err(open_error)?;
+        if let Some(rate) = plan.set_rate {
+            hal.set_nominal_sample_rate(dev, rate.into())
+                .map_err(|e| OpenError::RateNotSet {
+                    rate,
+                    code: e.code(),
+                    text: e.to_string(),
+                })?;
+        }
+        let holds = after_loss(req) == Some(AfterLoss::Hold);
+        (dev, plan, before, holds)
+    };
+    // Release `shared.hal` while waiting up to `RATE_WAIT` for the device to switch rate so
+    // concurrent host calls and callbacks never stall behind the 10 ms poll sleeps.
+    if !runs_at(shared, dev, plan.rate) {
+        if plan.set_rate.is_some() {
+            let mut hal = lock(&shared.hal);
+            let _ = hal.set_nominal_sample_rate(dev, before);
+        }
+        return Err(unsupported(format!(
+            "the device did not change to {} Hz",
+            plan.rate
+        )));
+    }
     let mut hal = lock(&shared.hal);
     let hal = &mut **hal;
-    // Before anything else: opening an input without the user's answer would make the system ask.
-    if req.direction == Direction::Input {
-        match hal.microphone_access().map_err(open_error)? {
-            MicrophoneAccess::Allowed => {}
-            MicrophoneAccess::NotAsked => return Err(OpenError::PermissionNeeded),
-            _ => return Err(OpenError::Denied),
-        }
-    }
-    let dev = choose(hal, &req.device, req.direction)?;
-    let plan = Plan::read(hal, dev, req, wrote)?;
-    let before = hal.nominal_sample_rate(dev).map_err(open_error)?;
-    if let Some(rate) = plan.set_rate {
-        hal.set_nominal_sample_rate(dev, rate.into())
-            .map_err(|e| OpenError::RateNotSet {
-                rate,
-                code: e.code(),
-                text: e.to_string(),
-            })?;
-    }
-    let holds = after_loss(req) == Some(AfterLoss::Hold);
     match register(hal, dev, &plan, overloads, holds) {
         Ok((mut on, granted)) => {
             on.rate_before = plan.set_rate.map(|_| before);
@@ -187,22 +204,24 @@ fn connect(
     }
 }
 
-/// Waits until `dev` runs at `rate`.
-fn runs_at(hal: &mut dyn Hal, dev: hal::DeviceId, rate: u32) -> bool {
+/// Waits until `dev` runs at `rate`, releasing `shared.hal` between polls so sleeps never hold the lock.
+fn runs_at(shared: &Shared, dev: hal::DeviceId, rate: u32) -> bool {
     let began = Instant::now();
-    while let Ok(now) = hal.nominal_sample_rate(dev) {
-        if now.round() == f64::from(rate) {
-            return true;
+    loop {
+        let now = lock(&shared.hal).nominal_sample_rate(dev);
+        match now {
+            Ok(now) if now.round() == f64::from(rate) => return true,
+            Ok(_) => {}
+            Err(_) => return false,
         }
         if began.elapsed() >= RATE_WAIT {
-            break;
+            return false;
         }
         thread::sleep(Duration::from_millis(10));
     }
-    false
 }
 
-/// Registers with a device that runs at the plan's rate, or is about to.
+/// Registers with a device that already runs at the plan's rate.
 fn register(
     hal: &mut dyn Hal,
     dev: hal::DeviceId,
@@ -210,12 +229,6 @@ fn register(
     overloads: &Arc<AtomicU64>,
     holds: bool,
 ) -> Result<(Open, Granted), OpenError> {
-    if !runs_at(hal, dev, plan.rate) {
-        return Err(unsupported(format!(
-            "the device did not change to {} Hz",
-            plan.rate
-        )));
-    }
     let block = hal.buffer_frame_size(dev).map_err(open_error)?;
     if below_floor(block, plan.rate) {
         let period_ns = u64::from(block) * 1_000_000_000 / u64::from(plan.rate.max(1));
@@ -736,5 +749,44 @@ impl Reopen for Device {
             // It is the default, or there is none to go to.
             _ => Standing::Default,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::simulator::{Drive, SimDevice, SimulatedCoreAudio};
+
+    #[test]
+    fn runs_at_releases_hal_lock_while_waiting() {
+        let sim = SimulatedCoreAudio::new(Drive::Manual);
+        let sim_dev = sim.add(SimDevice::builtin_speakers("wait-rate"));
+        sim.set_default(Direction::Output, Some(sim_dev));
+        let dev = {
+            let mut hal = sim.hal();
+            hal.default_device(Direction::Output).unwrap()
+        };
+        let shared = Arc::new(Shared {
+            hal: Mutex::new(sim.hal()),
+            sink: Mutex::new(None),
+            mine: Mutex::new(Vec::new()),
+        });
+        let waiter_shared = Arc::clone(&shared);
+        let waiter = thread::spawn(move || runs_at(&waiter_shared, dev, 44_100));
+
+        // Let `runs_at` enter its sleep loop, then prove another thread can acquire
+        // `shared.hal` promptly instead of blocking for the full 500 ms `RATE_WAIT`.
+        thread::sleep(Duration::from_millis(25));
+        let began = Instant::now();
+        {
+            let _guard = lock(&shared.hal);
+        }
+        let waited = began.elapsed();
+        assert!(
+            waited < Duration::from_millis(100),
+            "shared.hal stayed locked during runs_at wait: {waited:?}"
+        );
+        sim.edit(sim_dev, |d| d.rate = 44_100);
+        assert!(waiter.join().unwrap());
     }
 }
